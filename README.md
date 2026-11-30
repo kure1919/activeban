@@ -82,6 +82,13 @@ Rules:
   device, not by device category.
 - **TTL**: every ban expires (default 6 h). Expiry is not a "release" and
   carries no cooldown.
+- **Repeat reports**: a further report about an already-banned device
+  extends the TTL and is accumulated into the ban's report list and the
+  device history — never silently dropped. If the ban was already
+  reviewed and the new report is of a kind not yet seen in this episode,
+  or of a heavier trigger class, the ban is queued for review once more
+  (at most `max_auto_reverify` times per episode), so the final verdict
+  reflects every detector that spoke.
 - **Fail-closed review**: if the LLM API is unreachable, bans stay in place.
 
 The LLM receives detection data as structured JSON. Device names and DNS

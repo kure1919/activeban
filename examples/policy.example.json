@@ -7,6 +7,7 @@
   "00:11:22:33:44:02"
  ],
  "flap_threshold": 2,
+ "max_auto_reverify": 1,
  "ban_cmd": "/usr/local/sbin/activeban-ban",
  "release_cmd": "/usr/local/sbin/activeban-release",
  "role_users": {
