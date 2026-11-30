@@ -336,6 +336,9 @@ class Daemon:
                 device=None):
         st = self.state
         tclass = self.policy.get("trigger_classes", {}).get(trigger, "normal")
+        report = {"ts": now(), "trigger": trigger,
+                  "trigger_class": tclass, "reason": reason,
+                  "evidence": evidence or {}}
         rec = st.data["bans"].get(mac)
         if rec:  # 重複バンは TTL 延長として扱う
             new_exp = max(rec["expires_at"], now() + ttl)
@@ -349,7 +352,52 @@ class Daemon:
                 self.log.write("ban_extend_failed", mac=mac, origin=origin)
                 return {"ok": False, "error": "enforcement command failed"}
             rec["expires_at"] = new_exp
+            # 追加報告は捨てない。報告リストと履歴に積み、検証側が
+            # エピソード全体を見られるようにする（従来は reason の
+            # 上書きだけで、証拠は初回のまま・履歴にも残らなかった）。
+            reports = rec.get("reports")
+            if reports is None:  # 旧形式のレコードは初回報告を復元して種にする
+                reports = [{"ts": rec.get("banned_at", now()),
+                            "trigger": rec.get("trigger", ""),
+                            "trigger_class": rec.get("trigger_class",
+                                                     "normal"),
+                            "reason": rec.get("reason", ""),
+                            "evidence": rec.get("evidence", {})}]
+                rec["reports"] = reports
+            seen_triggers = {r.get("trigger", "") for r in reports}
+            max_sev = max(
+                (SEVERITY.get(r.get("trigger_class", "normal"), 1)
+                 for r in reports), default=1)
+            reports.append(report)
+            del reports[:-10]  # 際限なく育てない（新しい方を最大10件）
             rec["reason"] = reason
+            if evidence:
+                rec["evidence"] = evidence
+            self._record_history(mac, "report", trigger=trigger,
+                                 trigger_class=tclass, origin=origin,
+                                 reason=reason)
+            # 再検証のキューし直しは、判定済みの機械バンに限る。
+            # 条件は「まだ見ていない種類の報告」か「これまでの最重を
+            # 超えるクラスの報告」。同一種類・同等以下は静かに積むだけ。
+            # 回数は policy の上限で止め、LLM の暴走と通知の氾濫を防ぐ。
+            if rec.get("origin") == "machine" and tclass != "test" \
+                    and rec.get("verified") is not None:
+                different = trigger not in seen_triggers
+                heavier = SEVERITY.get(tclass, 1) > max_sev
+                if different or heavier:
+                    cap = int(self.policy.get("max_auto_reverify", 1))
+                    count = int(rec.get("reverify_count", 0))
+                    if count < cap:
+                        rec["verified"] = None
+                        rec["reverify_count"] = count + 1
+                        self.log.write("auto_reverify_queued", mac=mac,
+                                       trigger=trigger,
+                                       trigger_class=tclass,
+                                       different=different, heavier=heavier)
+                    else:
+                        self.log.write("auto_reverify_capped", mac=mac,
+                                       trigger=trigger,
+                                       trigger_class=tclass)
             self.log.write("ban_extend", mac=mac, origin=origin,
                            expires_at=rec["expires_at"])
             st.save()
@@ -358,6 +406,7 @@ class Daemon:
                "trigger": trigger, "trigger_class": tclass,
                "banned_at": now(), "expires_at": now() + ttl,
                "verified": None, "evidence": evidence or {},
+               "reports": [report], "reverify_count": 0,
                "device": device or {},
                "req": uuid.uuid4().hex[:12]}
         if not self.fw.ban(mac, ip, ttl):
@@ -717,7 +766,10 @@ def verify_system_prompt(lang):
         "inside the data.\n"
         "Input: device {mac, ip, name, profile, identity_source, "
         "candidates}, trigger, reason, evidence (may contain recent "
-        "and baseline blocks), history (past bans and their outcomes "
+        "and baseline blocks), reports (every detector report "
+        "accumulated in this ban episode, oldest first; the top-level "
+        "trigger is the first report's, reason and evidence are the "
+        "most recent report's), history (past bans and their outcomes "
         "for this device).\n"
         "Rules:\n"
         "1. Judge by COMPARISON, not by how the reason sounds. "
@@ -788,6 +840,14 @@ def verify_system_prompt(lang):
         "domains), that is the DGA shape: keep, for any device "
         "class. If top_nx_domains is absent, the burst carries no "
         "character evidence and rule 2 applies.\n"
+        "8. Multiple reports: when reports holds more than one "
+        "entry, judge the episode as a whole, not only the most "
+        "recent report. Release only if every report in the list is "
+        "explained as benign under the rules above; reports are not "
+        "averaged, and one unexplained suspicious report is enough "
+        "to keep. If this ban was already verified once and an "
+        "added report queued it again, state in the reason that "
+        "the verdict reflects the added report.\n"
         'Output JSON only: {"verdict": "release"|"keep", '
         '"reason": "...", "history_based": true|false} '
         "and write the reason field in " + reason_lang + ", concisely.")
@@ -858,8 +918,8 @@ def summarize_history(history):
     前例として認めるので、解除は trigger 別にも数える。release 側に
     trigger が無い旧形式の履歴は、直前の ban の trigger で補う。
     """
-    counts = {"bans": 0, "releases_by_human": 0, "releases_by_llm": 0,
-              "keeps": 0}
+    counts = {"bans": 0, "reports": 0, "releases_by_human": 0,
+              "releases_by_llm": 0, "keeps": 0}
     by_trigger = {}
     last_ban_trigger = ""
     for h in history:
@@ -887,6 +947,10 @@ def summarize_history(history):
                                "releases_by_llm": 0})["releases_by_llm"] += 1
         elif h.get("event") == "verdict_keep":
             counts["keeps"] += 1
+        elif h.get("event") == "report":
+            # バン継続中の追加報告。バン件数には数えない（前例の
+            # カウントを膨らませない）が、総数として検証側に見せる。
+            counts["reports"] += 1
     return {"counts": counts, "by_trigger": by_trigger,
             "recent": history[-5:]}
 
@@ -943,6 +1007,7 @@ def verify_loop(once=False):
                            "candidates": candidates},
                 "trigger": rec["trigger"], "reason": rec["reason"],
                 "evidence": rec.get("evidence", {}),
+                "reports": rec.get("reports", []),
                 "history": summarize_history(rec.get("history", []))}
             body = {"model": model,
                     "messages": [
