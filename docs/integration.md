@@ -490,7 +490,19 @@ WIFI_IFACES="wlan0 wlan1"
 WEBHOOK_BAN_URL="http://homeassistant.local:8123/api/webhook/activeban-ban"
 WEBHOOK_RELEASE_URL="http://homeassistant.local:8123/api/webhook/activeban-release"
 # WEBHOOK_HEADER="Authorization: Bearer TOKEN"
+# Pi-hole pair only; ALL listed instances are updated on every
+# ban/release, and the operation fails (with rollback) if any one of
+# them cannot be confirmed:
+PIHOLE_URLS="https://192.168.1.53:8443 https://192.168.1.54:8443"
+PIHOLE_PASSWORD="..."        # application password, same on all instances
+# PIHOLE_GROUP="activeban-banned"
+# PIHOLE_CACERT="/etc/activeban/pihole-ca.pem"
 ```
+
+The Pi-hole pair only *parses* this file for its `PIHOLE_*` keys; it
+never executes it. Because `PIHOLE_PASSWORD` is a credential, keep
+`fw-target.conf` owned by root and readable only by the daemon user
+(mode `640`) once the Pi-hole pair is in use.
 
 Because the examples source this file as shell, protect it as trusted local
 configuration and restrict its permissions. The SSH key it points to should
@@ -508,6 +520,7 @@ names `activeban-ban` and `activeban-release`.
 | `flint` | OpenWrt over SSH | Adds/removes a MAC in the nftables set `inet activeban quarantine`. | Passes TTL to nft as an element timeout as well. The dedicated table/set/chain must be created first and recreated after reboot; see the script header. |
 | `wifi` | OpenWrt hostapd over SSH | Adds/removes a MAC in hostapd's deny ACL and deauthenticates on ban. | Runtime-only: hostapd restart clears it. Applies only to clients of that AP. |
 | `webhook` | any HTTP endpoint | POSTs a JSON event (`action`, `mac`, `ip`, `ttl_seconds`) to a configured URL. The far end decides what a ban means: a Home Assistant automation switching a smart plug off, a managed switch API, a ticket for a human. | The far end holds the state; TTL and release are daemon-driven. HTTP status ≥ 400 counts as failure. Guard the URL: it holds ban power. |
+| `pihole` | Pi-hole v6, all configured instances (REST API) | Assigns the client, keyed by MAC, exclusively to a dedicated group whose only list entry is a deny-all regex (`.*`); release removes the assignment (deleting the client entry when the ban group was its only group). Every instance is updated, or the operation fails and already-updated instances are rolled back — a device uses whichever resolver answers, so a one-sided ban would leak. Success is judged by re-reading the client entry on each instance. | The group and regex entry persist on each Pi-hole; membership is daemon-driven via release/TTL. DNS-layer only: it stops name resolution for devices that use Pi-hole, not direct-IP traffic or DNS-over-HTTPS to an outside resolver. The pair owns the Pi-hole client entry of any MAC it bans. Configuration (`PIHOLE_*`) and the app-password / `app_sudo` notes are in the script header and `examples/pihole.example.conf`. |
 | `template` | custom | Argument-checked starting point that deliberately exits `1` until implemented. | Replace the placeholder with a real, idempotent action. |
 
 ---
