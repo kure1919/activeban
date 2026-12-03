@@ -1,5 +1,7 @@
 # activeban
 
+**activeban — SOCは備えだ** (*a SOC is something you build before you need it*)
+
 An **AI-driven active ban system** for home networks: **machine detection bans
 a device immediately, an LLM reviews the ban afterwards and releases false
 positives, and a human has the final say.**
