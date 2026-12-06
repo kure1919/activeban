@@ -38,6 +38,13 @@ SOCK_PATH = os.environ.get("ACTIVEBAN_SOCK", "/run/activeban/activeban.sock")
 NC_CONF = os.environ.get("ACTIVEBAN_NC_CONF", "/etc/activeban/nextcloud.json")
 LLM_CONF = os.environ.get("ACTIVEBAN_LLM_CONF", "/etc/activeban/llm.json")
 SPOOL_PATH = os.environ.get("ACTIVEBAN_SPOOL", "/var/lib/activeban/spool.jsonl")
+# ローカル専用の通知メモ（任意）。ファイルがあれば、その内容を全ての
+# Talk 通知の末尾に差し込む。文面は配備先ローカルの関心事であり、
+# コードやリポジトリには含めない。読み取りは送信ごとに行うので、
+# 編集にデーモンの再起動は不要。読めない・空の場合は何も付けない。
+NOTE_PATH = os.environ.get("ACTIVEBAN_NOTIFY_NOTE",
+                           "/etc/activeban/notify-note.txt")
+NOTE_MAX_CHARS = 1000
 # ソケットプロトコル: 要求・応答とも JSON 1 行＋改行でフレーミングする。
 # JSON 自体に終端記号は無いので、改行を区切りとする規約を両方向で統一した
 # （旧来の無区切り一発 recv は廃止。互換フォールバックは持たない）。
@@ -203,9 +210,21 @@ class Talker:
         self._last_flush_try = 0
         self._last_fail_log = 0
 
+    def _note_suffix(self):
+        # 通知メモの差し込み文。失敗は通知自体を止めない（fail-open）。
+        try:
+            with open(NOTE_PATH, encoding="utf-8") as f:
+                note = f.read().strip()
+        except Exception:
+            return ""
+        if not note:
+            return ""
+        return "\n---\n" + note[:NOTE_MAX_CHARS]
+
     def _post(self, text):
         if not self.conf:
             return False
+        text = text + self._note_suffix()
         url = (self.conf["base_url"].rstrip("/") +
                "/ocs/v2.php/apps/spreed/api/v1/chat/" + self.conf["token"])
         data = json.dumps({"message": text}).encode()
