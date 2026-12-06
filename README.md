@@ -20,7 +20,7 @@ and pluggable:
   a CLI — or pipe one JSON object to `report --json-stdin` — works: a DNS
   monitor, Suricata, Zeek, a log watcher, …
   A published detector that speaks this contract:
-  [lanlookout](https://github.com/kure1919/lanlookout), a home-LAN
+  [drift2alert](https://github.com/kure1919/drift2alert), a home-LAN
   baseline anomaly monitor (DNS via Pi-hole today, router flow data
   planned). It is one detector among possible ones, not a required part.
 - **Enforcement** is delegated to two external commands you provide
