@@ -112,6 +112,8 @@ def make_daemon(tmp, executors=None, extra_policy=None, neigh=None):
         "executors": executors,
         "collector": {
             "neigh_path": os.path.join(tmp, "router_neigh.txt"),
+            "interfaces": {"br-lan.20": ["192.168.20.0/24"],
+                           "br-lan.10": ["192.168.10.0/24"]},
             "freshness_seconds": 900,
             "allowed_cidrs": ["192.168.20.0/24", "192.168.10.0/24"],
             "static_protected_ips": ["192.168.20.1"],
@@ -229,9 +231,12 @@ with tempfile.TemporaryDirectory() as tmp:
     check("stale verdict refused",
           not d.handle("llm", {"cmd": "verdict", "mac": MAC,
                                "req": "deadbeef", "gen": gen,
+                               "executors": ["pihole", "nft-wan"],
                                "verdict": "release"})["ok"])
     res = d.handle("llm", {"cmd": "verdict", "mac": MAC, "req": req,
-                           "gen": gen, "verdict": "keep",
+                           "gen": gen,
+                           "executors": ["pihole", "nft-wan"],
+                           "verdict": "keep",
                            "reason": "bad"})
     exp = d.state.data["bans"][MAC]["pihole"]["expires_at"]
     check("keep does not extend TTL",

@@ -3,14 +3,20 @@
 #
 # UNVERIFIED ON REAL HARDWARE. This script has not been run against a
 # live maia/electra (OpenWrt) yet: nft syntax, chain priority vs fw4,
-# flowtable/HW offload interaction, NAT/NAT66 address matching, and
-# element timeout update behaviour all need the electra bench first.
-# Use ACTIVEBAN_DRY_RUN=1 to see the exact nft commands it would run.
+# flowtable/HW offload interaction, NAT/NAT66 address matching,
+# element timeout update behaviour, and the exact nft JSON schema
+# (set elem val/expires fields, rule expr shape) all need the electra
+# bench first. Use ACTIVEBAN_DRY_RUN=1 to see the nft commands it
+# would run (dry run simulates a missing table and empty sets so the
+# full structure-check / rebuild / operation sequence is visible).
 #
 # Contract:  activeban-ip ban|release ip <IP> [ttl_seconds]
 #            activeban-ip check
 # Exit codes: 0 = success, 3 = not applicable, 4 = unknown,
 #             other = failure. Last stdout line is machine-readable JSON.
+# "unknown" (4) means the actual state could not be observed (nft
+# execution failure or uninterpretable output); it is never reported
+# as an empty set or as success.
 #
 # Two modes:
 # - Local mode (runs on the gateway, e.g. as an SSH forced command):
@@ -30,13 +36,20 @@
 #                             but as a match interface it is whatever
 #                             device actually carries WAN traffic)
 #   ACTIVEBAN_ALLOWED_CIDRS   space-separated CIDRs a ban target must
-#                             belong to (required; fail closed)
+#                             belong to (required for ban; fail closed.
+#                             Not applied to release: an element that
+#                             was banned under an older configuration
+#                             must stay releasable after the config
+#                             changes.)
 #   ACTIVEBAN_PROTECTED_IPS   space-separated IPs never banned here
+#                             (ban only, same reason as above)
 #   ACTIVEBAN_NFT_GRACE       seconds added to the daemon TTL for the
 #                             nft element timeout (default 300). The
 #                             daemon owns the absolute deadline; the
 #                             element timeout is only a self-release
-#                             backstop if the daemon dies.
+#                             backstop if the daemon dies. check
+#                             reports expires_at = now + remaining
+#                             element expires - grace.
 #   ACTIVEBAN_DRY_RUN=1       print nft commands, change nothing.
 #
 # Structure owned by this script (fw4 tables are never touched):
@@ -49,21 +62,58 @@
 #       ip  daddr @banned4 iifname <wan> drop
 #       ip6 saddr @banned6 oifname <wan> drop
 #       ip6 daddr @banned6 iifname <wan> drop
-# If the table vanished (gateway reboot / fw4 reload side effects),
-# it is recreated and the recreation is reported in the JSON payload;
-# the daemon's reconciler re-applies the full desired set via check.
+# Every operation first reads the table back as JSON and verifies the
+# whole structure (chain hook/priority/policy, set types and timeout
+# flags, all four drop rules with direction/interface/set reference,
+# and no extra objects). A missing or inconsistent structure is
+# rebuilt atomically in one `nft -f` transaction touching only
+# inet activeban_wan, re-adding the existing elements that could be
+# read (with their remaining timeout). The rebuild is reported in
+# the JSON payload (rebuilt / rebuild_reasons / preserved_elements /
+# dropped_elements; "recreated" is kept as an alias of "rebuilt").
+# If the structure cannot be observed at all (nft failure other than
+# "table missing", or uninterpretable JSON) the operation reports
+# unknown instead of rebuilding blindly over unread elements.
+#
+# ban refreshes an existing element's timeout with delete+add in a
+# single nft -f transaction (presence is read first, because delete
+# of an absent element would abort the transaction; a failed
+# transaction is retried against a fresh read). release deletes the
+# element and then reads the set back: still present = failure,
+# absent = success (idempotent), unreadable = unknown.
 # Router input/output and same-L2 lateral traffic are out of scope.
 import ipaddress
 import json
+import math
 import os
 import re
 import shlex
 import subprocess
 import sys
+import time
 
 TABLE = "activeban_wan"
+CHAIN = "forward"
+PRIORITY = -10
+# set name -> (address version, nft type)
+SETS = {"banned4": (4, "ipv4_addr"), "banned6": (6, "ipv6_addr")}
+# (payload protocol, address field, meta key, set name)
+EXPECTED_RULES = (
+    ("ip", "saddr", "oifname", "banned4"),
+    ("ip", "daddr", "iifname", "banned4"),
+    ("ip6", "saddr", "oifname", "banned6"),
+    ("ip6", "daddr", "iifname", "banned6"),
+)
 CONF_PATH = os.environ.get("ACTIVEBAN_TARGET_CONF",
                            "/etc/activeban/fw-target.conf")
+
+
+class UnknownError(Exception):
+    """Actual state could not be observed; report exit 4, not empty."""
+
+
+class NftError(RuntimeError):
+    """An nft mutation was attempted and failed."""
 
 
 def emit(status, code, **fields):
@@ -74,7 +124,11 @@ def emit(status, code, **fields):
 
 
 def parse_argv(argv):
-    """Validate the common contract. Returns (op, ip, ttl) or raises."""
+    """Validate the common contract. Returns (op, ip, ttl) or raises.
+
+    Format validation (parseable IP, not link-local/multicast/
+    loopback/unspecified/scoped) applies to ban and release alike;
+    the allowed-CIDR / protected guard is ban-only (see guard())."""
     if not argv:
         raise ValueError("no operation")
     op = argv[0]
@@ -92,7 +146,7 @@ def parse_argv(argv):
         raise ValueError("unsupported target type %r" % argv[1])
     addr = ipaddress.ip_address(argv[2])  # rejects CIDR / junk
     if addr.is_link_local or addr.is_multicast or addr.is_loopback \
-            or addr.is_unspecified:
+            or addr.is_unspecified or getattr(addr, "scope_id", None):
         raise ValueError("target ip not ban-able: %s" % addr)
     ttl = None
     if op == "ban":
@@ -103,12 +157,17 @@ def parse_argv(argv):
 
 
 def guard(addr):
+    """Ban-only guard: allowed CIDRs + static protection.
+
+    Deliberately not applied to release, so an element banned under
+    an older configuration can still be removed after the allowed
+    CIDRs or the protected list change."""
     cidrs = os.environ.get("ACTIVEBAN_ALLOWED_CIDRS", "").split()
     if not cidrs:
         raise ValueError("ACTIVEBAN_ALLOWED_CIDRS not configured "
                          "(fail closed)")
     nets = [ipaddress.ip_network(c, strict=False) for c in cidrs]
-    if not any(addr in n for n in nets):
+    if not any(addr.version == n.version and addr in n for n in nets):
         raise ValueError("ip %s outside allowed CIDRs" % addr)
     protected = {str(ipaddress.ip_address(x)) for x in
                  os.environ.get("ACTIVEBAN_PROTECTED_IPS", "").split()}
@@ -116,120 +175,633 @@ def guard(addr):
         raise ValueError("ip %s is statically protected" % addr)
 
 
+def grace_seconds():
+    grace = int(os.environ.get("ACTIVEBAN_NFT_GRACE", "300"))
+    if grace < 0 or grace > 604800:
+        raise ValueError("bad ACTIVEBAN_NFT_GRACE")
+    return grace
+
+
+# --- nft JSON parsing -------------------------------------------------
+
+def _is_number(v):
+    return isinstance(v, (int, float)) and not isinstance(v, bool) \
+        and math.isfinite(v)
+
+
+def parse_nft_json(text, what):
+    """Parse `nft -j ...` output into its object list.
+
+    Raises UnknownError on anything uninterpretable: unreadable
+    output must never be mistaken for "missing" or "empty"."""
+    try:
+        doc = json.loads(text)
+    except (ValueError, TypeError) as e:
+        raise UnknownError("cannot parse nft JSON for %s: %s"
+                           % (what, e))
+    if not isinstance(doc, dict) \
+            or not isinstance(doc.get("nftables"), list):
+        raise UnknownError("unexpected nft JSON shape for %s" % what)
+    objects = doc["nftables"]
+    for obj in objects:
+        if not isinstance(obj, dict) or not obj:
+            raise UnknownError("unexpected nft JSON object for %s" % what)
+    return objects
+
+
+def _elem_parts(entry):
+    """Normalise one set-elem entry to (val, expires-or-None).
+
+    nft JSON shape: {"elem": {"val": "192.0.2.1", "expires": 1234}}
+    (expires = remaining seconds). Plain-string and bare-val forms
+    are tolerated; anything else raises ValueError."""
+    if isinstance(entry, str):
+        return entry, None
+    if isinstance(entry, dict):
+        inner = entry.get("elem", entry)
+        if isinstance(inner, dict) and "val" in inner:
+            return inner["val"], inner.get("expires")
+    raise ValueError("unrecognised set element entry")
+
+
+def _parse_elem_addr(val, setname):
+    version, _ = SETS[setname]
+    if not isinstance(val, str):
+        raise ValueError("element val is not an address string")
+    addr = ipaddress.ip_address(val)  # ValueError on junk/range
+    if addr.version != version or getattr(addr, "scope_id", None):
+        raise ValueError("element %s does not belong in %s"
+                         % (val, setname))
+    return addr
+
+
+def parse_set_elements(set_obj, setname, require_expires=False):
+    """Strict element list of a set object: [{addr, expires}].
+
+    Raises UnknownError if any element cannot be read as a managed
+    address, or (with require_expires) if its remaining timeout is
+    not observable. Addresses are normalised via ipaddress, so IPv6
+    forms compare and report canonically."""
+    raw = set_obj.get("elem", [])
+    if not isinstance(raw, list):
+        raise UnknownError("set %s elem is not a list" % setname)
+    elements = []
+    seen = set()
+    for entry in raw:
+        try:
+            val, expires = _elem_parts(entry)
+            addr = _parse_elem_addr(val, setname)
+        except ValueError as e:
+            raise UnknownError("unreadable element in set %s: %s"
+                               % (setname, e))
+        if expires is not None and (not _is_number(expires)
+                                    or expires < 0):
+            raise UnknownError("unreadable expires for %s in set %s"
+                               % (addr, setname))
+        if require_expires and expires is None:
+            raise UnknownError("no observable expires for %s in set %s"
+                               % (addr, setname))
+        if str(addr) in seen:
+            raise UnknownError("duplicate element %s in set %s"
+                               % (addr, setname))
+        seen.add(str(addr))
+        elements.append({"addr": addr, "expires": expires})
+    return elements
+
+
+def _preservable_elements(set_obj, setname):
+    """Tolerant element read for rebuild: (kept, dropped_count).
+
+    Keeps every element that is a plain address of the set's family;
+    a numeric remaining expires becomes the re-added timeout, an
+    element without expires is kept without a timeout, and anything
+    unreadable (range/prefix/junk/expired) is counted as dropped."""
+    raw = set_obj.get("elem", [])
+    if not isinstance(raw, list):
+        raise UnknownError("set %s elem is not a list" % setname)
+    kept, dropped, seen = [], 0, set()
+    for entry in raw:
+        try:
+            val, expires = _elem_parts(entry)
+            addr = _parse_elem_addr(val, setname)
+        except ValueError:
+            dropped += 1
+            continue
+        if str(addr) in seen:
+            dropped += 1
+            continue
+        if expires is None:
+            timeout = None
+        elif _is_number(expires) and expires > 0:
+            timeout = max(1, int(math.ceil(expires)))
+        else:
+            dropped += 1  # already expired or unreadable deadline
+            continue
+        seen.add(str(addr))
+        kept.append({"set": setname, "addr": addr, "timeout": timeout})
+    return kept, dropped
+
+
+def _rule_signature(rule, wan):
+    """(protocol, field, meta key, set) if rule is exactly one of the
+    managed drop rules for this WAN interface, else None."""
+    expr = rule.get("expr")
+    if not isinstance(expr, list):
+        raise UnknownError("rule expr is not a list")
+    payload = meta = None
+    verdict = None
+    for item in expr:
+        if not isinstance(item, dict) or len(item) != 1:
+            raise UnknownError("unrecognised rule expr entry")
+        (kind, body), = item.items()
+        if kind == "counter":
+            continue
+        if kind == "drop":
+            verdict = "drop"
+            continue
+        if kind not in ("match", "lookup") or not isinstance(body, dict):
+            return None
+        if body.get("op", "==") != "==":
+            return None
+        left, right = body.get("left"), body.get("right")
+        if isinstance(left, dict) and isinstance(left.get("payload"),
+                                                 dict):
+            p = left["payload"]
+            if payload is not None:
+                return None
+            ref = right.get("set") if isinstance(right, dict) else right
+            if not isinstance(ref, str):
+                return None
+            payload = (p.get("protocol"), p.get("field"),
+                       ref.lstrip("@"))
+        elif isinstance(left, dict) and isinstance(left.get("meta"),
+                                                   dict):
+            if meta is not None or not isinstance(right, str):
+                return None
+            meta = (left["meta"].get("key"), right)
+        else:
+            return None
+    if verdict != "drop" or payload is None or meta is None:
+        return None
+    if meta[1] != wan:
+        return None
+    sig = (payload[0], payload[1], meta[0], payload[2])
+    return sig if sig in EXPECTED_RULES else None
+
+
+def validate_structure(objects, wan):
+    """Verify the managed table from `nft -j list table` objects.
+
+    Returns (problems, preserved_elements, dropped_count). An empty
+    problems list means the structure is exactly as managed.
+    Raises UnknownError when the output shape cannot be interpreted
+    (that is "cannot observe", not "missing": no blind rebuild)."""
+    problems = []
+    preserved, dropped = [], 0
+    tables, sets, chains, rules = [], {}, {}, []
+    for obj in objects:
+        if "metainfo" in obj:
+            continue
+        kind = next((k for k in ("table", "set", "chain", "rule")
+                     if k in obj), None)
+        if kind is None:
+            problems.append("unexpected_object:%s"
+                            % ",".join(sorted(obj)))
+            continue
+        body = obj[kind]
+        if not isinstance(body, dict):
+            raise UnknownError("%s object is not a dict" % kind)
+        for key in ("family", "table", "name", "chain"):
+            if key in body and not isinstance(body[key], str):
+                raise UnknownError("%s %s is not a string" % (kind, key))
+        if kind == "table":
+            tables.append(body)
+        elif kind == "set":
+            name = body.get("name")
+            if name in sets:
+                problems.append("duplicate_set:%s" % name)
+                if name in SETS:  # still salvage its elements
+                    kept, d = _preservable_elements(body, name)
+                    preserved += kept
+                    dropped += d
+            else:
+                sets[name] = body
+        elif kind == "chain":
+            name = body.get("name")
+            if name in chains:
+                problems.append("duplicate_chain:%s" % name)
+            else:
+                chains[name] = body
+        else:
+            rules.append(body)
+
+    if not tables:
+        problems.append("missing_table_object")
+    if len(tables) > 1:
+        problems.append("duplicate_table_object")
+    for t in tables:
+        if t.get("family") != "inet" or t.get("name") != TABLE:
+            problems.append("unexpected_table:%s/%s"
+                            % (t.get("family"), t.get("name")))
+
+    for name in sets:
+        if name not in SETS:
+            problems.append("unexpected_set:%s" % name)
+    for name, (version, nft_type) in SETS.items():
+        body = sets.get(name)
+        if body is None:
+            problems.append("missing_set:%s" % name)
+            continue
+        if body.get("family") != "inet" or body.get("table") != TABLE:
+            problems.append("set_%s_wrong_table" % name)
+        stype = body.get("type")
+        if isinstance(stype, list):
+            stype_ok = stype == [nft_type]
+        elif isinstance(stype, str):
+            stype_ok = stype == nft_type
+        else:
+            raise UnknownError("set %s type is uninterpretable" % name)
+        if not stype_ok:
+            problems.append("set_%s_type:%r" % (name, body.get("type")))
+        flags = body.get("flags", [])
+        if not isinstance(flags, list) \
+                or not all(isinstance(f, str) for f in flags):
+            raise UnknownError("set %s flags are uninterpretable" % name)
+        if set(flags) != {"timeout"}:
+            problems.append("set_%s_flags:%s"
+                            % (name, ",".join(sorted(flags)) or "none"))
+        kept, d = _preservable_elements(body, name)
+        preserved += kept
+        dropped += d
+    # Dedupe preserved across duplicate set objects.
+    seen, unique = set(), []
+    for el in preserved:
+        key = (el["set"], str(el["addr"]))
+        if key in seen:
+            dropped += 1
+        else:
+            seen.add(key)
+            unique.append(el)
+    preserved = unique
+
+    for name in chains:
+        if name != CHAIN:
+            problems.append("unexpected_chain:%s" % name)
+    chain = chains.get(CHAIN)
+    if chain is None:
+        problems.append("missing_chain:%s" % CHAIN)
+    else:
+        if chain.get("family") != "inet" \
+                or chain.get("table") != TABLE:
+            problems.append("chain_wrong_table")
+        for field, want in (("type", "filter"), ("hook", "forward"),
+                            ("policy", "accept")):
+            got = chain.get(field)
+            if got is not None and not isinstance(got, str):
+                raise UnknownError("chain %s is uninterpretable" % field)
+            if got != want:
+                problems.append("chain_%s:%r" % (field, got))
+        prio = chain.get("prio", chain.get("priority"))
+        if prio is not None and (not isinstance(prio, int)
+                                 or isinstance(prio, bool)):
+            raise UnknownError("chain priority is uninterpretable")
+        if prio != PRIORITY:
+            problems.append("chain_priority:%r" % (prio,))
+
+    found = []
+    for rule in rules:
+        if rule.get("family") != "inet" or rule.get("table") != TABLE \
+                or rule.get("chain") != CHAIN:
+            problems.append("unexpected_rule_location")
+            continue
+        sig = _rule_signature(rule, wan)
+        if sig is None:
+            problems.append("unexpected_rule")
+        else:
+            found.append(sig)
+    for sig in EXPECTED_RULES:
+        if sig not in found:
+            problems.append("missing_rule:%s %s @%s %s %s drop"
+                            % (sig[0], sig[1], sig[3], sig[2], wan))
+        elif found.count(sig) > 1:
+            problems.append("duplicate_rule:%s %s @%s"
+                            % (sig[0], sig[1], sig[3]))
+    return problems, preserved, dropped
+
+
+# --- nft script builders (pure, unit-testable) ------------------------
+
+def _element_lines(setname, items):
+    """add element lines for [(addr, timeout-or-None)], chunked."""
+    lines = []
+    for i in range(0, len(items), 64):
+        chunk = items[i:i + 64]
+        body = ", ".join(
+            "%s timeout %ds" % (addr, timeout) if timeout else str(addr)
+            for addr, timeout in chunk)
+        lines.append("add element inet %s %s { %s }"
+                     % (TABLE, setname, body))
+    return lines
+
+
+def build_rebuild_script(wan, preserved):
+    """One nft -f transaction replacing only inet activeban_wan.
+
+    add+delete+add of the same table is the atomic-replace idiom:
+    the first add makes delete succeed whether or not the table
+    existed, and the whole file is applied as one transaction."""
+    lines = [
+        "add table inet %s" % TABLE,
+        "delete table inet %s" % TABLE,
+        "add table inet %s" % TABLE,
+        "add set inet %s banned4 { type ipv4_addr; flags timeout; }"
+        % TABLE,
+        "add set inet %s banned6 { type ipv6_addr; flags timeout; }"
+        % TABLE,
+        "add chain inet %s %s { type filter hook forward "
+        "priority %d; policy accept; }" % (TABLE, CHAIN, PRIORITY),
+    ]
+    for proto, field, meta_key, setname in EXPECTED_RULES:
+        lines.append('add rule inet %s %s %s %s @%s %s "%s" drop'
+                     % (TABLE, CHAIN, proto, field, setname,
+                        meta_key, wan))
+    for setname in SETS:
+        items = [(el["addr"], el["timeout"]) for el in preserved
+                 if el["set"] == setname]
+        lines += _element_lines(setname, items)
+    return "\n".join(lines) + "\n"
+
+
+def build_ban_script(setname, addr, timeout, present):
+    """delete+add in one transaction when the element already
+    exists (re-adding alone may not refresh the timeout); a plain
+    add when it does not (delete of an absent element would abort
+    the transaction)."""
+    lines = []
+    if present:
+        lines.append("delete element inet %s %s { %s }"
+                     % (TABLE, setname, addr))
+    lines += _element_lines(setname, [(addr, timeout)])
+    return "\n".join(lines) + "\n"
+
+
+def elements_to_targets(elements_by_set, now, grace):
+    """check payload targets: logical deadline = now + remaining
+    element expires - grace. Caller guarantees expires is present."""
+    targets = []
+    for setname in SETS:
+        for el in elements_by_set.get(setname, []):
+            targets.append({
+                "type": "ip",
+                "value": str(el["addr"]),
+                "expires_at": int(now + el["expires"] - grace),
+                "_sort": (el["addr"].version, int(el["addr"])),
+            })
+    targets.sort(key=lambda t: t.pop("_sort"))
+    return targets
+
+
+# --- nft execution ------------------------------------------------------
+
+def _default_runner(args, input_text):
+    r = subprocess.run(["nft"] + args, input=input_text,
+                       capture_output=True, text=True, timeout=10)
+    return r.returncode, r.stdout, r.stderr
+
+
 class Nft:
-    def __init__(self):
-        self.dry = os.environ.get("ACTIVEBAN_DRY_RUN") == "1"
+    """nft access with injectable runner (tests) and dry-run mode.
+
+    Dry run records every command and simulates a missing table /
+    empty sets, so the structure check, rebuild transaction and the
+    operation's own commands are all visible; after the simulated
+    rebuild the table reads back as valid."""
+
+    def __init__(self, dry=None, runner=None):
+        self.dry = (os.environ.get("ACTIVEBAN_DRY_RUN") == "1") \
+            if dry is None else dry
+        self.runner = runner or _default_runner
         self.commands = []
+        self.structure = None  # last ensure_structure() report
+        self._dry_rebuilt = False
+        self._wan = None
 
-    def run(self, args, check=True):
-        self.commands.append("nft " + " ".join(args))
+    def _exec(self, args, input_text=None):
+        display = "nft " + " ".join(args)
+        if input_text is not None:
+            display += " <<'EOF'\n" + input_text.rstrip("\n") + "\nEOF"
+        self.commands.append(display)
         if self.dry:
-            return ""
-        r = subprocess.run(["nft"] + args, capture_output=True,
-                           text=True, timeout=10)
-        if check and r.returncode != 0:
-            raise RuntimeError("nft %s failed: %s"
-                               % (" ".join(args), r.stderr.strip()[:200]))
-        return r.stdout
+            return self._dry_exec(args)
+        try:
+            return self.runner(args, input_text)
+        except Exception as e:
+            raise UnknownError("cannot run nft %s: %s"
+                               % (" ".join(args), e))
 
-    def table_exists(self):
-        if self.dry:
-            return False
-        r = subprocess.run(["nft", "list", "table", "inet", TABLE],
-                           capture_output=True, text=True, timeout=10)
-        return r.returncode == 0
+    def _dry_exec(self, args):
+        if args[:3] == ["-j", "list", "table"]:
+            if not self._dry_rebuilt:
+                return 1, "", "Error: No such file or directory"
+            return 0, json.dumps({"nftables":
+                                  _valid_structure_objects(self._wan)}), ""
+        if args[:3] == ["-j", "list", "set"]:
+            name = args[-1]
+            return 0, json.dumps({"nftables": [{"set": {
+                "family": "inet", "table": TABLE, "name": name,
+                "type": SETS[name][1], "flags": ["timeout"],
+                "elem": []}}]}), ""
+        if args == ["-f", "-"]:
+            self._dry_rebuilt = True
+        return 0, "", ""
+
+    def run_script(self, script):
+        """Apply an nft -f transaction; returns (rc, stderr)."""
+        rc, _out, err = self._exec(["-f", "-"], input_text=script)
+        return rc, err
+
+    def list_table_objects(self):
+        """Objects of inet activeban_wan, or None if the table is
+        missing. Any other nft failure / bad JSON is UnknownError:
+        missing and unobservable are different states."""
+        rc, out, err = self._exec(["-j", "list", "table", "inet", TABLE])
+        if rc != 0:
+            if re.search(r"no such|does not exist",
+                         err or "", re.IGNORECASE):
+                return None
+            raise UnknownError("nft list table failed: %s"
+                               % (err or "").strip()[:200])
+        return parse_nft_json(out, "list table inet %s" % TABLE)
+
+    def list_set_elements(self, setname, require_expires=False):
+        rc, out, err = self._exec(
+            ["-j", "list", "set", "inet", TABLE, setname])
+        if rc != 0:
+            raise UnknownError("nft list set %s failed: %s"
+                               % (setname, (err or "").strip()[:200]))
+        objects = parse_nft_json(out, "list set %s" % setname)
+        matches = [o["set"] for o in objects
+                   if isinstance(o.get("set"), dict)
+                   and o["set"].get("name") == setname]
+        if len(matches) != 1:
+            raise UnknownError("set %s not uniquely readable" % setname)
+        body = matches[0]
+        if body.get("family") != "inet" or body.get("table") != TABLE \
+                or body.get("type") != SETS[setname][1] \
+                or not isinstance(body.get("flags"), list) \
+                or "timeout" not in body["flags"]:
+            raise UnknownError("set %s has unexpected shape" % setname)
+        return parse_set_elements(body, setname,
+                                  require_expires=require_expires)
 
     def ensure_structure(self, wan):
-        """Create table/sets/chain/rules if missing. Returns recreated."""
-        if self.table_exists():
-            return False
-        self.run(["add", "table", "inet", TABLE])
-        self.run(["add", "set", "inet", TABLE, "banned4",
-                  "{ type ipv4_addr; flags timeout; }"])
-        self.run(["add", "set", "inet", TABLE, "banned6",
-                  "{ type ipv6_addr; flags timeout; }"])
-        self.run(["add", "chain", "inet", TABLE, "forward",
-                  "{ type filter hook forward priority -10; "
-                  "policy accept; }"])
-        for fam, setname in (("ip", "banned4"), ("ip6", "banned6")):
-            self.run(["add", "rule", "inet", TABLE, "forward",
-                      fam, "saddr", "@" + setname,
-                      "oifname", wan, "drop"])
-            self.run(["add", "rule", "inet", TABLE, "forward",
-                      fam, "daddr", "@" + setname,
-                      "iifname", wan, "drop"])
-        return True
+        """Verify the managed structure; rebuild it atomically if
+        missing/inconsistent. Returns the report dict (also kept on
+        self.structure so error payloads can carry it)."""
+        self._wan = wan
+        objects = self.list_table_objects()
+        if objects is None:
+            problems, preserved, dropped = ["table_missing"], [], 0
+        else:
+            problems, preserved, dropped = validate_structure(objects,
+                                                              wan)
+        # rebuilt/preserved are only claimed once the transaction
+        # has actually been applied.
+        report = {"rebuilt": False, "recreated": False,
+                  "rebuild_reasons": problems,
+                  "preserved_elements": 0, "dropped_elements": 0}
+        self.structure = report
+        if not problems:
+            return report
+        rc, err = self.run_script(build_rebuild_script(wan, preserved))
+        if rc != 0:
+            raise NftError("structure rebuild failed: %s"
+                           % (err or "").strip()[:200])
+        report.update(rebuilt=True, recreated=True,
+                      preserved_elements=len(preserved),
+                      dropped_elements=dropped)
+        # Read back: a rebuild that does not verify is not a success.
+        objects = self.list_table_objects()
+        if objects is None:
+            raise NftError("table still missing after rebuild")
+        problems, _p, _d = validate_structure(objects, wan)
+        if problems:
+            raise NftError("structure still invalid after rebuild: %s"
+                           % "; ".join(problems))
+        return report
 
 
-def local_main(op, addr, ttl):
+def _valid_structure_objects(wan):
+    """The managed structure as nft JSON objects (dry-run readback)."""
+    objects = [{"metainfo": {"json_schema_version": 1}},
+               {"table": {"family": "inet", "name": TABLE}}]
+    for name, (_v, nft_type) in SETS.items():
+        objects.append({"set": {"family": "inet", "table": TABLE,
+                                "name": name, "type": nft_type,
+                                "flags": ["timeout"], "elem": []}})
+    objects.append({"chain": {"family": "inet", "table": TABLE,
+                              "name": CHAIN, "type": "filter",
+                              "hook": "forward", "prio": PRIORITY,
+                              "policy": "accept"}})
+    for proto, field, meta_key, setname in EXPECTED_RULES:
+        objects.append({"rule": {
+            "family": "inet", "table": TABLE, "chain": CHAIN,
+            "expr": [
+                {"match": {"op": "==",
+                           "left": {"payload": {"protocol": proto,
+                                                "field": field}},
+                           "right": "@" + setname}},
+                {"match": {"op": "==",
+                           "left": {"meta": {"key": meta_key}},
+                           "right": wan}},
+                {"drop": None}]}})
+    return objects
+
+
+def local_main(op, addr, ttl, nft=None, now_fn=time.time):
     wan = os.environ.get("ACTIVEBAN_WAN_IFACE", "")
     if not wan or not re.match(r"^[A-Za-z0-9_.-]+$", wan):
         return emit("failed", 1, error="ACTIVEBAN_WAN_IFACE not set "
                     "or invalid")
-    nft = Nft()
+    nft = nft or Nft()
+    extra = {}
     try:
-        if op in ("ban", "release"):
-            guard(addr)
-        recreated = nft.ensure_structure(wan)
+        grace = grace_seconds() if op in ("ban", "check") else 0
+        if op == "ban":
+            guard(addr)  # ban only; release must always be able to
+            # remove an element banned under an older configuration
+        structure = nft.ensure_structure(wan)
+        extra.update(structure)
         setname = "banned4" if addr and addr.version == 4 else "banned6"
         if op == "ban":
-            grace = int(os.environ.get("ACTIVEBAN_NFT_GRACE", "300"))
-            # delete-then-add: re-adding an existing element does not
-            # refresh its timeout on older kernels.
-            nft.run(["delete", "element", "inet", TABLE, setname,
-                     "{ %s }" % addr], check=False)
-            nft.run(["add", "element", "inet", TABLE, setname,
-                     "{ %s timeout %ds }" % (addr, ttl + grace)])
-            return emit("ok", 0, op=op, target=str(addr),
-                        recreated=recreated, dry_run=nft.dry,
-                        commands=nft.commands if nft.dry else None)
+            timeout = ttl + grace
+            last_err = ""
+            for _attempt in range(3):
+                elements = nft.list_set_elements(setname)
+                present = any(el["addr"] == addr for el in elements)
+                rc, err = nft.run_script(
+                    build_ban_script(setname, addr, timeout, present))
+                if rc == 0:
+                    return emit("ok", 0, op=op, target=str(addr),
+                                timeout_seconds=timeout,
+                                dry_run=nft.dry,
+                                commands=nft.commands if nft.dry
+                                else None, **extra)
+                # Presence may have changed under us (expiry or a
+                # concurrent op); re-read and retry the transaction.
+                last_err = (err or "").strip()[:200]
+            raise NftError("ban transaction failed: %s" % last_err)
         if op == "release":
-            nft.run(["delete", "element", "inet", TABLE, setname,
-                     "{ %s }" % addr], check=False)
+            rc, _out, err = nft._exec(
+                ["delete", "element", "inet", TABLE, setname,
+                 "{ %s }" % addr])
+            # The delete result alone proves nothing: absent element
+            # is an idempotent success, a failed delete that leaves
+            # the element behind is a failure. Read the set back.
+            elements = nft.list_set_elements(setname)
+            if any(el["addr"] == addr for el in elements):
+                raise NftError(
+                    "release failed: %s still present in %s "
+                    "(delete rc=%d: %s)"
+                    % (addr, setname, rc, (err or "").strip()[:120]))
             return emit("ok", 0, op=op, target=str(addr),
-                        recreated=recreated, dry_run=nft.dry,
-                        commands=nft.commands if nft.dry else None)
+                        dry_run=nft.dry,
+                        commands=nft.commands if nft.dry else None,
+                        **extra)
         # check: enumerate managed elements with remaining timeouts
-        targets = []
-        if not nft.dry:
-            import time
-            grace = int(os.environ.get("ACTIVEBAN_NFT_GRACE", "300"))
-            for name in ("banned4", "banned6"):
-                out = nft.run(["list", "set", "inet", TABLE, name])
-                for m in re.finditer(
-                        r"([0-9a-fA-F:.]+)(?:\s+timeout\s+"
-                        r"(\d+)([smhd]))?", out):
-                    ip = m.group(1)
-                    try:
-                        ipaddress.ip_address(ip)
-                    except ValueError:
-                        continue
-                    expires = None
-                    if m.group(2):
-                        mult = {"s": 1, "m": 60, "h": 3600,
-                                "d": 86400}[m.group(3)]
-                        expires = int(time.time()) \
-                            + int(m.group(2)) * mult - grace
-                    targets.append({"type": "ip", "value": ip,
-                                    "expires_at": expires})
-        return emit("ok", 0, targets=targets, recreated=recreated,
+        now = int(now_fn())
+        elements_by_set = {
+            name: nft.list_set_elements(name, require_expires=True)
+            for name in SETS}
+        return emit("ok", 0,
+                    targets=elements_to_targets(elements_by_set, now,
+                                                grace),
                     dry_run=nft.dry,
-                    commands=nft.commands if nft.dry else None)
+                    commands=nft.commands if nft.dry else None, **extra)
+    except UnknownError as e:
+        if nft.structure and not extra:
+            extra.update(nft.structure)
+        return emit("unknown", 4, error=str(e)[:300], dry_run=nft.dry,
+                    commands=nft.commands if nft.dry else None, **extra)
     except Exception as e:
-        return emit("failed", 1, error=str(e)[:200])
+        if nft.structure and not extra:
+            extra.update(nft.structure)
+        return emit("failed", 1, error=str(e)[:300], dry_run=nft.dry,
+                    commands=nft.commands if nft.dry else None, **extra)
 
 
 def ssh_main(argv):
     conf = {}
+    conf_path = os.environ.get("ACTIVEBAN_TARGET_CONF", CONF_PATH)
     try:
-        with open(CONF_PATH, encoding="utf-8") as f:
+        with open(conf_path, encoding="utf-8") as f:
             for line in f:
                 m = re.match(r"^(NFT_[A-Z_]+)\s*=\s*(.*)$", line.strip())
                 if m:
                     conf[m.group(1)] = m.group(2).strip().strip("'\"")
     except OSError as e:
         return emit("failed", 1, error="cannot read %s: %s"
-                    % (CONF_PATH, e))
+                    % (conf_path, e))
     host, user, key = (conf.get("NFT_HOST"), conf.get("NFT_USER"),
                        conf.get("NFT_KEY"))
     if not (host and user and key):
