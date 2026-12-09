@@ -23,8 +23,12 @@ and pluggable:
   [drift2alert](https://github.com/kure1919/drift2alert), a home-LAN
   baseline anomaly monitor (DNS via Pi-hole today, router flow data
   planned). It is one detector among possible ones, not a required part.
-- **Enforcement** is delegated to two external commands you provide
-  (`ban_cmd` / `release_cmd`), called with `(MAC, IP, TTL)` / `(MAC, IP)`.
+- **Enforcement** is delegated to registered executor commands
+  (independent executors: Pi-hole DNS ban, nft WAN drop, Wi-Fi kick),
+  each reconciled separately against the daemon's command state;
+  partial failure keeps the successful defences. The legacy
+  `ban_cmd` / `release_cmd` pair still works as a single executor.
+  See `docs/integration.md` section 7.
   Example scripts are included for:
   - log-only (default, safe)
   - ASUS routers — SSH + iptables (WAN block)
