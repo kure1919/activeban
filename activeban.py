@@ -35,6 +35,9 @@ import urllib.error
 import urllib.request
 import uuid
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import everytrust_resolver as resolver  # vendored, see file header
+
 POLICY_PATH = os.environ.get("ACTIVEBAN_POLICY", "/etc/activeban/policy.json")
 STATE_PATH = os.environ.get("ACTIVEBAN_STATE", "/var/lib/activeban/state.json")
 LOG_PATH = os.environ.get("ACTIVEBAN_LOG", "/var/log/activeban.log")
@@ -447,19 +450,31 @@ class ExecutorRunner:
         res = self._run([command, "check"], timeout)
         if res["status"] != "ok":
             return res
-        targets = []
-        for t in (res.get("payload") or {}).get("targets", []):
-            if isinstance(t, dict) and t.get("type") in ("ip", "mac") \
-                    and t.get("value"):
-                targets.append({"type": t["type"],
+        def _parse(items):
+            out = []
+            for t in items or []:
+                if isinstance(t, dict) and t.get("type") in ("ip", "mac") \
+                        and t.get("value"):
+                    out.append({"type": t["type"],
                                 "value": str(t["value"]),
                                 "expires_at": t.get("expires_at")})
-        return {"status": "ok", "targets": targets}
+            return out
+
+        payload = res.get("payload") or {}
+        return {"status": "ok", "targets": _parse(payload.get("targets")),
+                "partial_targets": _parse(
+                    payload.get("partial_targets"))}
 
 
 # ---------------- 読み取りコレクタ（同定・保護集合） ----------------
-
-_FRESH_NEIGH_STATES = {"REACHABLE", "DELAY", "PROBE", "NOARP", "PERMANENT"}
+#
+# 同定は drift2alert の resolver を vendored した everytrust_resolver を
+# 使う（R02）。独自実装は持たない: 正規化・優先順位・鮮度・STALE・
+# リンクローカル除外・IF×CIDR 制約は resolver の仕様が正。
+# 執行時点の帰属は「現在有効な観測」だけで決める。情報源ごとに鮮度を
+# 判定し、鮮度切れ・未来 mtime・欠落の情報源は正引きにも逆引きにも
+# 使わない（R01/R03）。既存対象の保持は命令側の責務で、観測欠落だけ
+# では削除しない。
 
 
 def _norm_ip(text):
@@ -474,7 +489,10 @@ class Collector:
 
     ファイルは外部コレクタ（collector/activeban-collect.sh）が
     forced-command SSH で取得して原子的に置く。mtime が取得成功時刻
-    であり鮮度の正。鮮度切れの間は新規の MAC 不明 IP バンだけを止める。
+    であり鮮度の正。設定された情報源はすべて必須: どれか1つでも
+    欠落・鮮度切れ・未来 mtime なら保護集合は不完全として、
+    新規の MAC 不明 IP バンを止める（R03）。既知 MAC の同定には
+    有効な情報源だけを使う（完全性とは別の判定）。
     """
 
     def __init__(self, policy):
@@ -486,6 +504,8 @@ class Collector:
                                or cfg.get("lease_path"))
         self.freshness = int(cfg.get("freshness_seconds", 900))
         self.interfaces = cfg.get("interfaces") or {}
+        if not isinstance(self.interfaces, dict):
+            raise ValueError("collector.interfaces must be an object")
         self.allowed_cidrs = []
         for c in cfg.get("allowed_cidrs", []):
             self.allowed_cidrs.append(
@@ -497,7 +517,8 @@ class Collector:
         for ip, mac in (cfg.get("static_map") or {}).items():
             nip, nmac = _norm_ip(ip), norm_mac(mac or "")
             if nip and nmac:
-                self.static_map[nip] = nmac
+                # resolver の MAC は小文字。境界で揃える。
+                self.static_map[nip] = nmac.lower()
 
     def _read(self, path):
         if not path:
@@ -509,82 +530,87 @@ class Collector:
         except OSError:
             return None, 0
 
+    def _source_valid(self, text, mtime):
+        """情報源単位の鮮度判定（R01/R03）。未来 mtime は数分の
+        時刻ずれだけ吸収し、それ以上は無効（鮮度延長にしない）。"""
+        return text is not None and mtime > 0 \
+            and now() - mtime <= self.freshness \
+            and mtime <= now() + 300
+
     def snapshot(self):
-        """{fresh: ip->mac, stale: ip->mac, mac_ips, mac_ips_all,
-        fetched_at, fresh_enough, configured} を返す。"""
-        fresh, stale = {}, {}
+        """{fresh, stale, mac_ips, mac_ips_all, fetched_at, configured,
+        fresh_enough, protection_ready, sources} を返す。
+
+        fresh: 現在有効な観測で resolver が勝者と判定した ip->MAC
+        （大文字）。stale: STALE 観測のみの ip->MAC（保護集合用）。
+        mac_ips: 逆引き（正引き勝者のみ、STALE は新規対象にしない）。
+        mac_ips_all: mac_ips + stale（保護集合用に保守的）。
+        """
+        observations = []
+        sources = {}
         fetched = []
-        text, mtime = self._read(self.cfg.get("neigh_path"))
-        if text is not None:
-            fetched.append(mtime)
-            nets = {}
-            for dev, cidrs in self.interfaces.items():
-                nets[dev] = [ipaddress.ip_network(str(c), strict=False)
-                             for c in cidrs]
-            for line in text.splitlines():
-                parts = line.split()
-                if not parts:
-                    continue
-                dst = _norm_ip(parts[0])
-                if not dst:
-                    continue
-                dev = mac = None
-                states = set()
-                i = 1
-                while i < len(parts):
-                    if parts[i] == "dev" and i + 1 < len(parts):
-                        dev = parts[i + 1]
-                        i += 2
-                    elif parts[i] == "lladdr" and i + 1 < len(parts):
-                        mac = norm_mac(parts[i + 1])
-                        i += 2
-                    else:
-                        states.add(parts[i].upper())
-                        i += 1
-                if not mac:
-                    continue
-                addr = ipaddress.ip_address(dst)
-                if addr.is_link_local or addr.is_multicast \
-                        or addr.is_loopback or addr.is_unspecified:
-                    continue
-                if nets:
-                    if dev not in nets or not any(
-                            addr in n for n in nets[dev]):
-                        continue
-                if states & _FRESH_NEIGH_STATES:
-                    fresh[dst] = mac
-                    stale.pop(dst, None)
-                elif "STALE" in states and dst not in fresh:
-                    stale[dst] = mac
-        text, mtime = self._read(self.cfg.get("lease_path"))
-        if text is not None:
-            fetched.append(mtime)
-            for line in text.splitlines():
-                parts = line.split()
-                if len(parts) < 3:
-                    continue
-                try:
-                    expiry = int(parts[0])
-                except ValueError:
-                    continue
-                mac, ip = norm_mac(parts[1]), _norm_ip(parts[2])
-                if mac and ip and expiry > now() and ip not in fresh:
-                    fresh[ip] = mac
-        for ip, mac in self.static_map.items():
-            fresh.setdefault(ip, mac)
-        fetched_at = min(fetched) if fetched else 0
-        mac_ips, mac_ips_all = {}, {}
-        for ip, mac in fresh.items():
-            mac_ips.setdefault(mac, set()).add(ip)
-            mac_ips_all.setdefault(mac, set()).add(ip)
+        required_ok = self.configured
+        if self.cfg.get("neigh_path"):
+            text, mtime = self._read(self.cfg["neigh_path"])
+            valid = self._source_valid(text, mtime) \
+                and bool(self.interfaces)
+            # IF×CIDR 未指定時は router neighbor 情報源を無効化する
+            # （R02。全 IF 採用へ緩めない）。
+            sources["neigh"] = {"valid": valid, "mtime": mtime,
+                                "interfaces_configured":
+                                bool(self.interfaces)}
+            if valid:
+                fetched.append(mtime)
+                observations += resolver.router_neigh_observations(
+                    text, mtime, now(), self.interfaces,
+                    freshness_seconds=self.freshness)
+            else:
+                required_ok = False
+        if self.cfg.get("lease_path"):
+            text, mtime = self._read(self.cfg["lease_path"])
+            valid = self._source_valid(text, mtime)
+            sources["lease"] = {"valid": valid, "mtime": mtime}
+            if valid:
+                fetched.append(mtime)
+                obs, _bad = resolver.parse_dnsmasq_leases(
+                    text, mtime, "collector-lease")
+                observations += [
+                    o for o in obs
+                    if o.lease_expires_at is None
+                    or o.lease_expires_at > now()]
+            else:
+                required_ok = False
+        res = resolver.Resolver(observations=observations,
+                                static_map=self.static_map)
+        fresh, stale = {}, {}
+        fresh_ips = set()
+        for o in observations:
+            if o.source in ("router_neighbor", "dhcp_lease"):
+                fresh_ips.add(o.ip_address)
+            elif o.source == "router_neighbor_stale":
+                stale.setdefault(o.ip_address, o.mac_address.upper())
+        fresh_ips |= set(self.static_map)
+        mac_ips = {}
+        for ip in sorted(fresh_ips):
+            mac = res.resolve(ip, now())
+            if mac:
+                mac = mac.upper()
+                fresh[ip] = mac
+                mac_ips.setdefault(mac, set()).add(ip)
+        # STALE は fresh の勝者を上書きしない。保護集合には残す。
+        stale = {ip: mac for ip, mac in stale.items()
+                 if fresh.get(ip) != mac}
+        mac_ips_all = {mac: set(ips) for mac, ips in mac_ips.items()}
         for ip, mac in stale.items():
             mac_ips_all.setdefault(mac, set()).add(ip)
         return {"fresh": fresh, "stale": stale, "mac_ips": mac_ips,
-                "mac_ips_all": mac_ips_all, "fetched_at": fetched_at,
+                "mac_ips_all": mac_ips_all,
+                "fetched_at": min(fetched) if fetched else 0,
                 "configured": self.configured,
-                "fresh_enough": bool(fetched) and
-                now() - fetched_at <= self.freshness
-                and fetched_at <= now() + 300}
+                "sources": sources,
+                # fresh_enough は互換名。意味は保護集合の完全性（R03）。
+                "fresh_enough": required_ok,
+                "protection_ready": required_ok}
 
     def ip_allowed(self, ip):
         if not self.allowed_cidrs:
@@ -598,9 +624,15 @@ class Collector:
 SCHEMA_VERSION = 2
 
 
+class CommitUnknownError(OSError):
+    """rename 後の fsync 失敗等、永続化結果が不明な状態（R11）。
+    再読込・確認まで執行を停止する。通常の保存前失敗とは区別する。"""
+
+
 def _empty_state():
     return {"schema": SCHEMA_VERSION, "bans": {}, "provisional": {},
-            "applied": {}, "cooldowns": {}, "holds": {}, "history": {}}
+            "applied": {}, "cooldowns": {}, "holds": {}, "history": {},
+            "seq": 0}
 
 
 def migrate_state(data, legacy_executor):
@@ -660,12 +692,18 @@ class State:
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, STATE_PATH)
-        # replace の永続化にはディレクトリ側の fsync が要る。
-        dfd = os.open(os.path.dirname(STATE_PATH) or ".", os.O_RDONLY)
+        # replace の永続化にはディレクトリ側の fsync が要る。ここで
+        # 失敗すると「ディスクには新状態、メモリは旧状態」があり得る
+        # ため、コミット結果不明として区別する（R11）。
         try:
-            os.fsync(dfd)
-        finally:
-            os.close(dfd)
+            dfd = os.open(os.path.dirname(STATE_PATH) or ".",
+                          os.O_RDONLY)
+            try:
+                os.fsync(dfd)
+            finally:
+                os.close(dfd)
+        except OSError as e:
+            raise CommitUnknownError(str(e)) from e
 
     def save(self):
         self.save_data(self.data)
@@ -707,6 +745,8 @@ class Daemon:
         self.reconcile_max_ops = int(
             policy.get("reconcile_max_ops", 20))
         self._last_reconcile = 0
+        self._halted = False  # 永続化結果不明で執行停止中（R11）
+        self._recon_cursor = 0  # reconcile 巡回位置（R19）
         # 起動時に許可を失った命令を取り消し、実状態へ収束させる。
         self._sweep_revoked()
         self.reconcile()
@@ -754,11 +794,42 @@ class Daemon:
     def _commit(self, candidate):
         try:
             State.save_data(candidate)
+        except CommitUnknownError as e:
+            # ディスクとメモリが食い違い得る。再読込して確定状態を
+            # 確認するまで執行を停止する（R11）。未確定命令を tick /
+            # reconcile で実行しない。
+            self._halted = True
+            self.log.write("state_commit_unknown", error=str(e)[:200])
+            return False
         except Exception as e:
             self.log.write("state_save_failed", error=str(e)[:200])
             return False
         self.state.data = candidate
         return True
+
+    def _reload_state(self):
+        """永続化結果不明からの復旧: ディスクの確定状態を読み直す。"""
+        raw = load_json(STATE_PATH, None)
+        if raw is None:
+            if os.path.exists(STATE_PATH):
+                return False  # 読めない/壊れている: 確認できるまで停止
+            raw = _empty_state()  # ファイル無し = 確定状態は空
+        legacy = [eid for eid, c in self.registry.items()
+                  if c.get("legacy")]
+        data, _migrated = migrate_state(
+            raw, legacy[0] if legacy else
+            self.policy.get("legacy_executor", "pihole"))
+        self.state.data = data
+        self._halted = False
+        self.log.write("state_reloaded_after_commit_unknown")
+        return True
+
+    @staticmethod
+    def _next_seq(data):
+        """命令の受理順序（R12）。banned_at の秒精度では新旧判定に
+        不足するため、永続化される単調連番を使う。"""
+        data["seq"] = int(data.get("seq", 0)) + 1
+        return data["seq"]
 
     def _candidate(self):
         return copy.deepcopy(self.state.data)
@@ -779,11 +850,26 @@ class Daemon:
         nip = _norm_ip(ip) if ip else None
         if nip:
             owner = snap["fresh"].get(nip)
-            # 検知時点の IP スナップショット。所有者が別 MAC に
-            # 変わっていたら入れない（新しい所有者を撃たない）。
-            if owner in (None, mac):
+            # 検知時点の IP ヒント。所有者が別 MAC に変わっていたら
+            # 入れない（新しい所有者を撃たない）。コレクタ設定時は
+            # 鮮度契約に従い、保護集合が不完全な間はヒントだけで
+            # 新規対象を作らない（R01）。
+            hint_ok = owner == mac or (
+                owner is None and (not snap["configured"]
+                                   or snap["protection_ready"]))
+            if hint_ok:
                 ips.add(nip)
-        return [{"type": "ip", "value": x} for x in sorted(ips)]
+        # 逆引き・ヒントとも許可 CIDR と有効アドレス条件で絞る（R17）。
+        out = []
+        for x in sorted(ips):
+            addr = ipaddress.ip_address(x)
+            if addr.is_link_local or addr.is_multicast \
+                    or addr.is_loopback or addr.is_unspecified:
+                continue
+            if not self.collector.ip_allowed(x):
+                continue
+            out.append({"type": "ip", "value": x})
+        return out
 
     # --- cooldown / hold（既存規則を維持、C04） ---
 
@@ -858,7 +944,26 @@ class Daemon:
                 cmds.pop(eid, None)
             if origin == "human":
                 # 人間引継ぎ: 置換する。max は取らず、旧機械命令は
-                # 破棄して復活させない（C02）。
+                # 破棄して復活させない（C02）。ただし物理対象は引き継ぐ:
+                # 観測欠落した IP 対象を、削除根拠（再帰属・保護一致・
+                # 範囲除外）が無いのに落とさない（R18）。権限・期限は
+                # 人間指定で置換し、対象だけが残る。
+                targets = self._targets_for(eid, mac, ip, snap)
+                if rec:
+                    have = {(t["type"], t["value"]) for t in targets}
+                    protection = self.wan_protection_set(snap) \
+                        if eid == "nft-wan" else set()
+                    for t in rec.get("targets", []):
+                        if (t["type"], t["value"]) in have:
+                            continue
+                        if t["type"] == "ip":
+                            owner = snap["fresh"].get(t["value"])
+                            if (owner and owner != mac) \
+                                    or t["value"] in protection \
+                                    or not self.collector.ip_allowed(
+                                        t["value"]):
+                                continue
+                        targets.append(t)
                 cmds[eid] = {
                     "mac": mac, "executor": eid, "ip": ip,
                     "origin": "human", "reason": reason,
@@ -867,7 +972,8 @@ class Daemon:
                     "verified": None, "evidence": evidence or {},
                     "reports": [report], "reverify_count": 0,
                     "device": device or {}, "req": episode_req, "gen": 1,
-                    "targets": self._targets_for(eid, mac, ip, snap)}
+                    "seq": self._next_seq(data),
+                    "targets": targets}
                 results[eid] = "replaced" if rec else "banned"
                 created = created or not rec
             elif rec and rec.get("origin") == "human":
@@ -930,6 +1036,7 @@ class Daemon:
                     "verified": None, "evidence": evidence or {},
                     "reports": [report], "reverify_count": 0,
                     "device": device or {}, "req": episode_req, "gen": 1,
+                    "seq": self._next_seq(data),
                     "targets": self._targets_for(eid, mac, ip, snap)}
                 results[eid] = "banned"
                 created = True
@@ -949,6 +1056,7 @@ class Daemon:
         recon = self.reconcile(executor_ids)
         partial = any(v["status"] in ("partial", "failed", "unknown")
                       for v in recon.values())
+        confirmed = all(v.get("confirmed") for v in recon.values())
         expires = max((self.state.data["bans"].get(mac, {})
                        .get(eid, {}).get("expires_at", 0)
                        for eid in executor_ids), default=0)
@@ -958,7 +1066,8 @@ class Daemon:
                  else "kept"),
                 "accepted": executor_ids, "executors": results,
                 "reconcile": recon, "partial": partial,
-                "applied": not partial, "expires_at": expires,
+                "applied": confirmed, "confirmed": confirmed,
+                "expires_at": expires,
                 "req": episode_req}
 
     def _accept_provisional(self, ip, origin, reason, trigger, ttl,
@@ -1001,7 +1110,8 @@ class Daemon:
                             "expires_at": now() + ttl,
                             "reason": reason, "trigger": trigger,
                             "trigger_class": tclass,
-                            "req": uuid.uuid4().hex[:12], "gen": 1})
+                            "req": uuid.uuid4().hex[:12], "gen": 1,
+                            "seq": self._next_seq(data)})
                 result = "replaced"
             elif rec.get("origin") == "human":
                 result = "human_ban_kept"
@@ -1018,7 +1128,7 @@ class Daemon:
                 "trigger_class": tclass, "banned_at": now(),
                 "expires_at": now() + ttl, "verified": None,
                 "evidence": evidence or {}, "device": device or {},
-                "req": req, "gen": 1,
+                "req": req, "gen": 1, "seq": self._next_seq(data),
                 "targets": [{"type": "ip", "value": nip}]}
             result = "banned"
         if not self._commit(data):
@@ -1031,7 +1141,9 @@ class Daemon:
             "partial", "failed", "unknown")
         return {"ok": True, "result": result, "provisional": True,
                 "accepted": ["nft-wan"], "reconcile": recon,
-                "partial": partial, "applied": not partial,
+                "partial": partial,
+                "applied": recon["nft-wan"].get("confirmed", False),
+                "confirmed": recon["nft-wan"].get("confirmed", False),
                 "req": req}
 
     # --- 命令受付: 解除 ---
@@ -1073,7 +1185,10 @@ class Daemon:
         return {"ok": True, "result": "released", "released": targets,
                 "origin_was": next(iter(removed.values())).get("origin"),
                 "reconcile": recon, "partial": partial,
-                "applied": not partial}
+                "applied": all(v.get("confirmed")
+                               for v in recon.values()),
+                "confirmed": all(v.get("confirmed")
+                                 for v in recon.values())}
 
     # --- リコンサイラ（C05/D04/D05） ---
 
@@ -1121,11 +1236,23 @@ class Daemon:
             for eid in self.state.data["applied"]:
                 if eid not in executor_ids:
                     executor_ids.append(eid)
+        if self._halted:
+            # 永続化結果不明: 再読込できるまで執行しない（R11）。
+            if not self._reload_state():
+                return {eid: {"status": "unknown", "ops": 0,
+                              "done": 0, "failed": 0,
+                              "check": "halted"}
+                        for eid in executor_ids}
         snap = self.collector.snapshot()
         results = {}
         deadline = time.monotonic() + self.reconcile_budget
         ops_left = self.reconcile_max_ops
         applied_changed = False
+        # 先頭 executor が予算を独占しないよう開始位置を巡回する（R19）。
+        if len(executor_ids) > 1:
+            start = self._recon_cursor % len(executor_ids)
+            executor_ids = executor_ids[start:] + executor_ids[:start]
+            self._recon_cursor += 1
         for eid in executor_ids:
             cfg = self.registry.get(eid)
             applied_entry = self.state.data["applied"].setdefault(
@@ -1138,14 +1265,26 @@ class Daemon:
             # actual の確認。check 不可なら applied キャッシュを
             # 既知の管理対象として使い、未知の対象は消さない（D04）。
             remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                # 予算切れ: check を始めず次周期へ繰り越す（R19）。
+                results[eid] = {"status": "partial", "ops": 0,
+                                "done": 0, "failed": 0,
+                                "check": "budget_exceeded"}
+                continue
             check = self.runner.check(
-                eid, timeout=min(self.runner.timeout,
-                                 max(1.0, remaining)),
+                eid, timeout=min(self.runner.timeout, remaining),
                 command_override=applied_entry.get("command"))
             unknown = check["status"] != "ok"
+            partial_actual = {}
             if not unknown:
                 actual = {(t["type"], t["value"]): t
                           for t in check["targets"]}
+                # 片側のみ適用（Pi-hole ペアの partial 等）: desired
+                # なら再 ban で修復し、desired でなければ release する
+                # （R05）。完全適用とは数えない。
+                partial_actual = {(t["type"], t["value"]): t
+                                  for t in check.get(
+                                      "partial_targets", [])}
                 # キャッシュを実状態へ同期（期限は既知分を保持）
                 new_cache = {}
                 for key, t in actual.items():
@@ -1154,6 +1293,8 @@ class Daemon:
                     new_cache[k] = {
                         "expires_at": t.get("expires_at")
                         or prev.get("expires_at"),
+                        "command_expires_at":
+                        prev.get("command_expires_at"),
                         "status": prev.get("status", "ok")}
                 if new_cache != cache:
                     applied_entry["targets"] = cache = new_cache
@@ -1167,7 +1308,8 @@ class Daemon:
                         "expires_at": v.get("expires_at")}
             # 操作列: 解除を先に（期限切れ・人間の解除を優先、C09）
             ops = []
-            for key in sorted(set(actual) - set(desired)):
+            for key in sorted((set(actual) | set(partial_actual))
+                              - set(desired)):
                 ops.append(("release", key, None))
             for key in sorted(desired):
                 want = desired[key]
@@ -1179,17 +1321,29 @@ class Daemon:
                             want["expires_at"]:
                         continue
                     ops.append(("ban", key, want))
-                elif cached.get("expires_at") is not None and \
-                        abs(cached["expires_at"]
-                            - want["expires_at"]) > 120:
-                    # 対象不変でも期限短縮・延長を反映（D05）
+                elif cached.get("command_expires_at") is not None and \
+                        cached["command_expires_at"] != want["expires_at"]:
+                    # 命令期限の変更は差が小さくても必ず反映する
+                    # （R09）。観測誤差の許容は check 読み戻し値との
+                    # 比較にだけ使い、命令期限の比較には使わない。
                     ops.append(("ban", key, want))
-            # check 確認不能そのものは部分成功ではない（legacy /
-            # pihole のように check を持たない executor が常時
-            # partial になるのを避ける）。確認不能であることは
-            # check フィールドに残し、操作の成否で判定する。
-            status = "partial" if check["status"] == "failed" \
-                else "applied"
+                elif cached.get("command_expires_at") is None and \
+                        cached.get("expires_at") is not None and \
+                        abs(cached["expires_at"]
+                            - want["expires_at"]) > 5:
+                    # 自分が投入した記録が無い（再起動直後等）場合は
+                    # 読み戻し期限との差で判定。5秒は読み戻し誤差の許容。
+                    ops.append(("ban", key, want))
+            # 確認不能を applied と返さない（R06）。受理・操作成功・
+            # 実状態確認済みを分離する: check が ok で操作が全て
+            # 成功した時だけ applied。check unknown で操作成功は
+            # operated_unconfirmed（キャッシュは確認の代替でない）。
+            if check["status"] == "failed":
+                status = "partial"
+            elif unknown:
+                status = "operated_unconfirmed"
+            else:
+                status = "applied"
             done = failed = 0
             for op, key, want in ops:
                 if ops_left <= 0 or time.monotonic() >= deadline:
@@ -1217,11 +1371,15 @@ class Daemon:
                     if res["status"] == "ok":
                         cache[k] = {"expires_at":
                                     current["expires_at"],
+                                    "command_expires_at":
+                                    current["expires_at"],
                                     "status": "ok"}
                         done += 1
                         applied_changed = True
                     elif res["status"] == "not_applicable":
                         cache[k] = {"expires_at":
+                                    current["expires_at"],
+                                    "command_expires_at":
                                     current["expires_at"],
                                     "status": "not_applicable"}
                         done += 1
@@ -1249,11 +1407,13 @@ class Daemon:
                                        error=res.get("error"))
             if failed:
                 status = "partial" if done else "failed"
-            elif status == "applied" and ops and done < len(ops):
+            elif status in ("applied", "operated_unconfirmed") \
+                    and ops and done < len(ops):
                 status = "partial"
             results[eid] = {"status": status, "ops": len(ops),
                             "done": done, "failed": failed,
-                            "check": check["status"]}
+                            "check": check["status"],
+                            "confirmed": status == "applied"}
         if applied_changed:
             # applied はキャッシュ。保存失敗でもメモリ上の値を保持し、
             # 次回 check / 再試行で収束させる。
@@ -1279,6 +1439,20 @@ class Daemon:
                     removed.append((mac, eid))
             if not data["bans"][mac]:
                 del data["bans"][mac]
+        # 暫定命令も取消対象（R04）。nft-wan 無効化・静的保護追加等で
+        # 明示的に許可を失ったら取り消し、再許可で復活させない。
+        # target_all=false 自体は暫定 BAN の取消理由にしない
+        # （本人判断: 未同定でも条件を満たせば暫定 BAN する）。
+        snap = self.collector.snapshot()
+        protection = self.wan_protection_set(snap)
+        nft_enabled = "nft-wan" in self.registry \
+            and self.registry["nft-wan"]["enabled"]
+        for pid in list(data["provisional"]):
+            rec = data["provisional"][pid]
+            if not nft_enabled or rec["ip"] in protection \
+                    or not self.collector.ip_allowed(rec["ip"]):
+                del data["provisional"][pid]
+                removed.append((rec["ip"], "nft-wan"))
         if removed and self._commit(data):
             for mac, eid in removed:
                 self.log.write("command_revoked_permission",
@@ -1298,7 +1472,8 @@ class Daemon:
             have = {t["value"] for t in rec.get("targets", [])
                     if t["type"] == "ip"}
             for ip in snap["mac_ips"].get(mac, set()):
-                if ip not in have and ip not in protection:
+                if ip not in have and ip not in protection \
+                        and self.collector.ip_allowed(ip):
                     rec.setdefault("targets", []).append(
                         {"type": "ip", "value": ip})
                     changed = True
@@ -1308,7 +1483,8 @@ class Daemon:
                 if t["type"] == "ip":
                     owner = snap["fresh"].get(t["value"])
                     if (owner and owner != mac) \
-                            or t["value"] in protection:
+                            or t["value"] in protection \
+                            or not self.collector.ip_allowed(t["value"]):
                         changed = True
                         self.log.write("target_ip_removed", mac=mac,
                                        ip=t["value"], owner=owner)
@@ -1349,6 +1525,15 @@ class Daemon:
                 self.log.write("provisional_dropped_human",
                                ip=rec["ip"], mac=mac)
                 continue
+            if existing and rec["origin"] == "human" \
+                    and existing.get("origin") == "human" \
+                    and int(existing.get("seq", 0)) \
+                    >= int(rec.get("seq", 0)):
+                # 後発の MAC 人間命令を古い暫定 human で上書きしない
+                # （R12）。合流は新規発火にしない。
+                self.log.write("provisional_dropped_stale_human",
+                               ip=rec["ip"], mac=mac)
+                continue
             if existing and rec["origin"] == "human":
                 # 人間引継ぎ。元の絶対期限を維持し新規 TTL にしない。
                 cmds["nft-wan"] = {
@@ -1362,6 +1547,7 @@ class Daemon:
                     "reports": [], "reverify_count": 0,
                     "device": rec.get("device", {}),
                     "req": rec["req"], "gen": rec.get("gen", 1),
+                    "seq": rec.get("seq", 0),
                     "targets": self._targets_for(
                         "nft-wan", mac, rec["ip"], snap)}
             elif existing:
@@ -1384,6 +1570,7 @@ class Daemon:
                     "reports": [], "reverify_count": 0,
                     "device": rec.get("device", {}),
                     "req": rec["req"], "gen": rec.get("gen", 1),
+                    "seq": rec.get("seq", 0),
                     "targets": self._targets_for(
                         "nft-wan", mac, rec["ip"], snap)}
             self._hist(data, mac, "provisional_merged", ip=rec["ip"],
@@ -1515,6 +1702,22 @@ class Daemon:
         if not mac:
             # MAC 不明: IP があれば暫定執行（nft-wan のみ）。
             # 名前だけでは執行しない（推定 MAC で掛けない）。
+            # 明示 executor 指定がある場合はその範囲内のみ（R13）。
+            # DNS-only 指定等から勝手に nft-wan を発火させない。
+            requested = self._requested_executors(msg)
+            if requested is not None:
+                if isinstance(requested, str):
+                    requested = [requested]
+                unknown = [x for x in requested
+                           if x not in self.registry]
+                if unknown:
+                    return {"ok": False,
+                            "error": "unknown executor(s): %s" % unknown}
+                if "nft-wan" not in requested:
+                    return {"ok": False, "result": "warn_only",
+                            "error": "identity unresolved and "
+                            "requested executors do not include "
+                            "nft-wan; no provisional ban"}
             if ip:
                 res = self._accept_provisional(
                     ip, role, msg.get("reason", ""), trigger, ttl,
@@ -1584,9 +1787,24 @@ class Daemon:
             # 対象 IP を持つ命令だけを対象にする。現在の帰属だけで
             # 別 MAC の BAN を解除しない（§2/E07）。
             nip = _norm_ip(ip)
+            requested = self._requested_executors(msg)
+            if requested is not None:
+                if isinstance(requested, str):
+                    requested = [requested]
+                unknown = [x for x in requested
+                           if x not in self.registry]
+                if unknown:
+                    return {"ok": False,
+                            "error": "unknown executor(s): %s" % unknown}
             prov = [pid for pid, r in
                     self.state.data["provisional"].items()
                     if r["ip"] == nip]
+            if prov and requested is not None \
+                    and "nft-wan" not in requested:
+                # 暫定解除でも明示 executor 指定を尊重する（R14）。
+                return {"ok": False, "error": "provisional ban is "
+                        "nft-wan only; requested executors do not "
+                        "include it"}
             if prov:
                 if role == "llm" and any(
                         self.state.data["provisional"][p]["origin"]
@@ -1610,6 +1828,14 @@ class Daemon:
             if len(owners) != 1:
                 return {"ok": False, "error": "ip release ambiguous "
                         "or unknown; specify mac"}
+            # 現在の帰属が別 MAC なら曖昧として指定を要求する（R14）。
+            # 記録済み所有者が一つでも、IP が別端末へ移っていれば
+            # IP 指定だけでは解除先を確定しない。
+            current_owner = self.collector.snapshot()["fresh"].get(nip)
+            if current_owner and current_owner != owners[0]:
+                return {"ok": False, "error": "ip now belongs to a "
+                        "different mac; specify mac/executor to "
+                        "release the recorded ban"}
             mac = owners[0]
         if not mac:
             return {"ok": False, "error": "bad mac"}
@@ -1658,12 +1884,13 @@ class Daemon:
             return {"ok": False, "error": "not banned"}
         req = msg.get("req")
         gen = msg.get("gen")
-        if not req:
-            # 古い verdict が新しい BAN・人間引継ぎに当たるのを防ぐ
-            # ため、req/世代の照合を必須にする（C07/D06）。
-            return {"ok": False,
-                    "error": "verdict requires req (episode id)"}
         requested = self._requested_executors(msg)
+        if not req or gen is None or requested is None:
+            # executor・req・gen を必須にする（R15）。gen 省略で世代
+            # 照合を迂回できない。再検証時は req を維持して gen が
+            # 変わるため、gen 無し verdict は古い判定の可能性がある。
+            return {"ok": False,
+                    "error": "verdict requires executors, req and gen"}
         targets = []
         for eid, rec in cmds.items():
             if requested is not None and eid not in requested:
@@ -1672,7 +1899,7 @@ class Daemon:
                 continue
             if rec.get("req") != req:
                 continue
-            if gen is not None and int(rec.get("gen", 1)) != int(gen):
+            if int(rec.get("gen", 1)) != int(gen):
                 continue
             targets.append(eid)
         if not targets:

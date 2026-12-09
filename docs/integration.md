@@ -820,9 +820,18 @@ Operations are idempotent; unknown is never treated as empty or as
 success. Shipped executors:
 
 - `fw.d/activeban-pihole` — wraps the Pi-hole pair (pair-internal
-  rollback unchanged). MAC targets only; IP targets (router
-  DNS-only) are not implemented yet and return not-applicable.
-  `check` returns unknown (cannot enumerate).
+  rollback unchanged). `check` reads back the managed set from every
+  instance: `targets` are confirmed on all instances,
+  `partial_targets` are present on only some (or non-exclusively);
+  the daemon repairs desired partials by re-ban and releases
+  undesired ones. An unreachable instance makes check `unknown`,
+  never an empty set. IP targets (router DNS-only, keyed by the
+  source IP Pi-hole actually sees) work only with
+  `PIHOLE_IP_TARGETS=1` in fw-target.conf — enable it only when
+  that IP is a single device's source; a shared source would
+  DNS-block everything behind it. IP release works regardless of
+  the flag. **Not yet verified on real hardware** for the IP-target
+  path.
 - `fw.d/activeban-ip` — nft-wan forward drop on the gateway via an
   SSH forced command, with CIDR/protected-IP guards and nft element
   timeouts (daemon TTL + grace). **Not yet verified on real
@@ -840,12 +849,46 @@ protection set (do-not-block devices' known IPs, non-permitted
 devices' known IPs including STALE, and `static_protected_ips`).
 When the collector later identifies the MAC, the provisional
 command merges into the MAC command under the normal authority and
-cooldown rules, keeping its absolute expiry. `collector/
+cooldown rules, keeping its absolute expiry.
+
+Provisional bans are deliberately NOT sent to LLM verification
+(review R16): they recover by TTL expiry, by protection discovery
+(the IP turns out to belong to a protected/non-permitted device),
+by merge into a MAC command (after which normal verification
+applies), or by manual release. This avoids verifying an episode
+whose device identity is unknown; the TTL bounds the exposure.
+
+Collector configuration notes: `collector.interfaces` (interface ->
+CIDR list) is required for the neighbor feed; without it the
+neighbor source is disabled (fail closed) and provisional bans are
+refused. Every configured feed is required: if any configured feed
+is missing, stale, or future-dated, the protection set is treated
+as incomplete and new provisional bans stop, while identification
+of known MACs still uses whichever feeds are valid. Identification
+itself is shared with drift2alert via the vendored
+`everytrust_resolver.py` (see its header for provenance/sync). `collector/
 activeban-collect.sh` fetches the gateway neighbor table and DHCP
 leases through per-feed forced-command SSH keys (separate from
-enforcement keys); file mtime is the freshness contract. IP-target
-release only acts on recorded targets, never on current attribution
-alone.
+enforcement keys); file mtime is the freshness contract. Success is
+judged by the ssh exit status alone: a successful fetch with empty
+output is a valid empty table/lease file and refreshes the mtime,
+while a failed fetch keeps the previous file and its old mtime.
+The feeds are independent — one failing does not stop the other
+from being installed — and the script exits non-zero if any
+configured feed failed. IP-target release only acts on recorded
+targets, never on current attribution alone.
+
+`deploy.sh` installs the executors above (plus the Pi-hole pair
+scripts the `activeban-pihole` wrapper delegates to), the collector
+program, and `everytrust_resolver.py` when present in the
+repository, all into `/usr/local/sbin/`. Installing is not
+enabling: executor enablement stays in `policy.json`, which
+`deploy.sh` does not edit on its own, and scheduling the collector
+(keys, `COLLECT_*` environment, timer/cron) is operator work.
+State files are never touched by a re-deploy, and the log pair is
+installed into the legacy `activeban-ban` / `activeban-release`
+slot only when that slot is empty or already holds the log pair —
+a real pair swapped into the slot is kept, never overwritten.
 
 ### IPC notes
 

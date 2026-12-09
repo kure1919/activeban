@@ -2,6 +2,7 @@
 # activeban executor: Pi-hole DNS ban (independent-executor contract).
 #
 # Contract:  activeban-pihole ban|release mac <MAC> [ttl_seconds]
+#            activeban-pihole ban|release ip <IP> [ttl_seconds]
 #            activeban-pihole check
 # Exit codes: 0 = success, 3 = not applicable, 4 = unknown,
 #             other = failure. Last stdout line is machine-readable JSON.
@@ -11,16 +12,37 @@
 # pair-internal consistency discipline: all configured instances are
 # updated, partial failure rolls back inside the pair, and the
 # verdict comes from re-reading the post-state. That discipline is
-# unchanged by the independent-executor redesign.
+# unchanged by the independent-executor redesign. Config reading
+# (fw-target.conf PIHOLE_* keys) and API authentication likewise live
+# in the pair; this wrapper holds no credential.
 #
-# Limits (explicit):
-# - MAC targets only. IP targets (DNS-only for a router itself, keyed
-#   by the source IP Pi-hole actually sees) are NOT implemented yet
-#   and return not_applicable; do not treat that as enforcement.
-# - check cannot enumerate the managed set, so it returns unknown.
-#   The daemon then reconciles from its applied cache with idempotent
-#   ban/release operations only; it never deletes unknown rules.
-# - TTL is accepted and ignored (daemon owns expiry), as with the pair.
+# check delegates to the pair's check mode, which reads the managed
+# set (clients in the ban group) back from every instance:
+#   {"status": "ok", "targets": [...], "partial_targets": [...],
+#    "other_targets": [...], "instances": [...]}
+# "targets" are confirmed exclusively in the ban group on ALL
+# instances; "partial_targets" are managed on some instance but not
+# confirmed everywhere (present_on / exclusive_on / missing_on /
+# unreachable_on name the instance URLs) and are deliberately NOT in
+# "targets", so a reconciler re-bans a desired partial target (the
+# pair then repairs every instance) instead of assuming it enforced.
+# Clients outside the ban group are unmanaged and never reported; a
+# missing ban group is zero managed targets, not an error. If any
+# instance cannot be read the result is status "unknown", exit 4,
+# targets empty, with the observed partial state and
+# "unreachable_instances" still reported -- never a fake empty set.
+#
+# IP targets (DNS-only, keyed by the source IP Pi-hole sees) work
+# only when the operator has explicitly enabled them with
+# PIHOLE_IP_TARGETS=1 in fw-target.conf; otherwise ban/release ip
+# return not_applicable (exit 3), never success. Enable it only
+# after confirming each such IP is a single terminal's source
+# address as seen by Pi-hole: banning a shared source (NAT/router
+# aggregating many devices) DNS-blocks everything behind it. check
+# reports IP targets (type "ip") whether or not the flag is on, so
+# existing IP bans stay visible. TTL is accepted and ignored
+# (daemon owns expiry), as with the pair.
+import ipaddress
 import json
 import os
 import re
@@ -41,31 +63,73 @@ def emit(status, code, **fields):
     return code
 
 
+def run_pair(args):
+    return subprocess.run(args, capture_output=True, text=True,
+                          timeout=28)
+
+
+def do_check():
+    # Either pair file implements check identically; the ban pair is
+    # the one whose path is configured here.
+    try:
+        r = run_pair([BAN_CMD, "check"])
+    except Exception as e:
+        return emit("unknown", 4, targets=[], partial_targets=[],
+                    error=str(e)[:200])
+    payload = None
+    for line in reversed(r.stdout.splitlines()):
+        if line.strip():
+            try:
+                payload = json.loads(line)
+            except ValueError:
+                payload = None
+            break
+    if not isinstance(payload, dict) \
+            or payload.get("status") not in ("ok", "unknown"):
+        # Old pair without check mode, crash, garbage: the managed
+        # set is unconfirmed, which is "unknown", never empty.
+        return emit("unknown", 4, targets=[], partial_targets=[],
+                    error=(r.stderr.strip()
+                           or "pair check failed (rc=%d)"
+                           % r.returncode)[:200])
+    payload.setdefault("targets", [])
+    payload.setdefault("partial_targets", [])
+    print(json.dumps(payload))
+    return 0 if payload["status"] == "ok" and r.returncode == 0 else 4
+
+
 def main(argv):
     if len(argv) < 2:
-        return emit("failed", 64, error="usage: ban|release mac <MAC> "
-                    "[ttl] | check")
+        return emit("failed", 64,
+                    error="usage: ban|release mac|ip <target> [ttl] "
+                          "| check")
     op = argv[1]
     if op == "check":
         if len(argv) != 2:
             return emit("failed", 64, error="check takes no arguments")
-        return emit("unknown", 4,
-                    error="pihole executor cannot enumerate managed "
-                          "targets")
+        return do_check()
     if op not in ("ban", "release"):
         return emit("failed", 64, error="unknown operation %r" % op)
     if len(argv) not in (4, 5):
         return emit("failed", 64, error="bad argument count")
     target_type, target = argv[2], argv[3]
-    if target_type == "ip":
-        return emit("not_applicable", 3,
-                    error="ip targets not implemented for pihole "
-                          "executor yet")
-    if target_type != "mac":
+    if target_type == "mac":
+        if not MAC_RE.match(target):
+            return emit("failed", 64, error="bad mac")
+        target = target.upper()
+    elif target_type == "ip":
+        try:
+            addr = ipaddress.ip_address(target)  # rejects CIDR/junk
+        except ValueError:
+            return emit("failed", 64, error="bad ip")
+        if addr.is_link_local or addr.is_multicast \
+                or addr.is_loopback or addr.is_unspecified:
+            return emit("failed", 64,
+                        error="ip target not ban-able: %s" % addr)
+        target = str(addr)
+    else:
         return emit("failed", 64,
                     error="unsupported target type %r" % target_type)
-    if not MAC_RE.match(target):
-        return emit("failed", 64, error="bad mac")
     ttl = "0"
     if op == "ban":
         if len(argv) != 5:
@@ -77,15 +141,21 @@ def main(argv):
         except ValueError:
             return emit("failed", 64, error="bad ttl")
     cmd = BAN_CMD if op == "ban" else RELEASE_CMD
-    args = [cmd, target.upper(), "", ttl] if op == "ban" \
-        else [cmd, target.upper(), ""]
+    args = [cmd, target, "", ttl] if op == "ban" else [cmd, target, ""]
     try:
-        r = subprocess.run(args, capture_output=True, text=True,
-                           timeout=28)
+        r = run_pair(args)
     except Exception as e:
         return emit("failed", 1, error=str(e)[:200])
     if r.returncode == 0:
-        return emit("ok", 0, op=op, target=target.upper())
+        return emit("ok", 0, op=op, target_type=target_type,
+                    target=target)
+    if r.returncode == 3:
+        # Pair says not applicable (e.g. IP targets not enabled).
+        # Surface it as-is: never dress it up as success.
+        return emit("not_applicable", 3, op=op,
+                    target_type=target_type, target=target,
+                    error=(r.stderr.strip()
+                           or "not applicable")[:200])
     return emit("failed", 1,
                 error=(r.stderr.strip() or "pair command failed")[:200])
 

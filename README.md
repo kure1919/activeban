@@ -166,7 +166,7 @@ Details and the staged procedure are in
 ## Layout
 
 - `activeban.py` — daemon + CLI + LLM verification loop (single file, stdlib only)
-- `deploy.sh` — idempotent installer (users, files, systemd units; log-only pair)
+- `deploy.sh` — idempotent installer (users, files, systemd units, executors, collector; log-only pair slot protected)
 - `fw.d/` — example enforcement commands (log / ASUS / OpenWrt
   nftables / OpenWrt Wi-Fi / webhook / Pi-hole / templates), with a
   stub-based test suite for the Pi-hole pair in `fw.d/pihole-tests/`

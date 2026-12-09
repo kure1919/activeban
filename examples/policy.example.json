@@ -40,6 +40,9 @@
  "collector": {
   "neigh_path": "/var/lib/activeban/router_neigh.txt",
   "lease_path": "/var/lib/activeban/dhcp.leases",
+  "interfaces": {
+   "br-lan.20": ["192.168.20.0/24"]
+  },
   "freshness_seconds": 900,
   "allowed_cidrs": [
    "192.168.20.0/24"
