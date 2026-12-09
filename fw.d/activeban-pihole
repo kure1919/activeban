@@ -1,0 +1,94 @@
+#!/usr/bin/env python3
+# activeban executor: Pi-hole DNS ban (independent-executor contract).
+#
+# Contract:  activeban-pihole ban|release mac <MAC> [ttl_seconds]
+#            activeban-pihole check
+# Exit codes: 0 = success, 3 = not applicable, 4 = unknown,
+#             other = failure. Last stdout line is machine-readable JSON.
+#
+# This wrapper delegates to the existing Pi-hole pair scripts
+# (activeban-ban-pihole / activeban-release-pihole), which own the
+# pair-internal consistency discipline: all configured instances are
+# updated, partial failure rolls back inside the pair, and the
+# verdict comes from re-reading the post-state. That discipline is
+# unchanged by the independent-executor redesign.
+#
+# Limits (explicit):
+# - MAC targets only. IP targets (DNS-only for a router itself, keyed
+#   by the source IP Pi-hole actually sees) are NOT implemented yet
+#   and return not_applicable; do not treat that as enforcement.
+# - check cannot enumerate the managed set, so it returns unknown.
+#   The daemon then reconciles from its applied cache with idempotent
+#   ban/release operations only; it never deletes unknown rules.
+# - TTL is accepted and ignored (daemon owns expiry), as with the pair.
+import json
+import os
+import re
+import subprocess
+import sys
+
+MAC_RE = re.compile(r"^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")
+BAN_CMD = os.environ.get("ACTIVEBAN_PIHOLE_BAN_CMD",
+                         "/usr/local/sbin/activeban-ban-pihole")
+RELEASE_CMD = os.environ.get("ACTIVEBAN_PIHOLE_RELEASE_CMD",
+                             "/usr/local/sbin/activeban-release-pihole")
+
+
+def emit(status, code, **fields):
+    rec = {"status": status}
+    rec.update(fields)
+    print(json.dumps(rec))
+    return code
+
+
+def main(argv):
+    if len(argv) < 2:
+        return emit("failed", 64, error="usage: ban|release mac <MAC> "
+                    "[ttl] | check")
+    op = argv[1]
+    if op == "check":
+        if len(argv) != 2:
+            return emit("failed", 64, error="check takes no arguments")
+        return emit("unknown", 4,
+                    error="pihole executor cannot enumerate managed "
+                          "targets")
+    if op not in ("ban", "release"):
+        return emit("failed", 64, error="unknown operation %r" % op)
+    if len(argv) not in (4, 5):
+        return emit("failed", 64, error="bad argument count")
+    target_type, target = argv[2], argv[3]
+    if target_type == "ip":
+        return emit("not_applicable", 3,
+                    error="ip targets not implemented for pihole "
+                          "executor yet")
+    if target_type != "mac":
+        return emit("failed", 64,
+                    error="unsupported target type %r" % target_type)
+    if not MAC_RE.match(target):
+        return emit("failed", 64, error="bad mac")
+    ttl = "0"
+    if op == "ban":
+        if len(argv) != 5:
+            return emit("failed", 64, error="ban requires ttl")
+        try:
+            ttl = str(int(argv[4]))
+            if int(ttl) <= 0:
+                raise ValueError
+        except ValueError:
+            return emit("failed", 64, error="bad ttl")
+    cmd = BAN_CMD if op == "ban" else RELEASE_CMD
+    args = [cmd, target.upper(), "", ttl] if op == "ban" \
+        else [cmd, target.upper(), ""]
+    try:
+        r = subprocess.run(args, capture_output=True, text=True,
+                           timeout=28)
+    except Exception as e:
+        return emit("failed", 1, error=str(e)[:200])
+    if r.returncode == 0:
+        return emit("ok", 0, op=op, target=target.upper())
+    return emit("failed", 1,
+                error=(r.stderr.strip() or "pair command failed")[:200])
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

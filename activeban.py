@@ -11,11 +11,15 @@
     上位が解除した端末は同一トリガークラスの再バンをクールダウン中は拒否する
   - TTL 満了は daemon が自動解除する（クールダウンは付かない）
 
-FW 実体は外部コマンドに委譲する（policy の ban_cmd / release_cmd）。
-ルーターの機種差（iptables / nftables）と SSH 情報はコマンド側に閉じ込め、
-このデーモンは機種を知らない。既定のコマンドはログに残すだけの安全側。
+執行は独立 executor 方式: 命令 bans[MAC][executor_id] が正本で、
+デーモンが登録 executor スクリプト（ban|release|check 共通契約）を
+直接呼び、desired/actual をリコンサイルする。方式間の一部失敗では
+成功した防御を維持する（全体ロールバックは無い）。旧
+ban_cmd/release_cmd のみの policy は legacy executor として互換動作する。
 """
 import argparse
+import copy
+import ipaddress
 import grp
 import json
 import os
@@ -83,6 +87,8 @@ MESSAGES = {
                          "検知理由: {detected}\n継続理由: {reason}\n"
                          "TTL 満了 {expires} に自動解除されます。人の判断も可能です。"),
         "ttl_expired": "[activeban] TTL 満了で自動解除しました: {label} (origin={origin})",
+        "partial": ("[activeban] 一部の執行方式が適用できていません"
+                    "（部分成功）: {label}。再試行を続けます。"),
     },
     "en": {
         "spool_flush": "[activeban] {count} queued notification(s)\n",
@@ -108,6 +114,8 @@ MESSAGES = {
                          "Released automatically at TTL expiry {expires}. "
                          "A human may override at any time."),
         "ttl_expired": "[activeban] Released by TTL expiry: {label} (origin={origin})",
+        "partial": ("[activeban] Some executors could not be applied "
+                    "(partial success): {label}. Retrying."),
     },
 }
 
@@ -154,49 +162,6 @@ class Log:
         with self.lock:
             with open(self.path, "a", encoding="utf-8") as f:
                 f.write(line + "\n")
-
-
-# ---------------- FW アダプタ（外部コマンド方式） ----------------
-
-class FwExternal:
-    """バン/解除の実作業は外部コマンドに委譲する。
-
-    契約: ban コマンドは引数 (mac, ip, ttl_seconds)、release コマンドは
-    引数 (mac, ip) で呼ばれ、終了コード 0 を成功とする。コマンドのパスは
-    policy の ban_cmd / release_cmd で指定する。ルーターの機種差
-    （ASUS の iptables、Flint/OpenWrt の nftables 等）と SSH 情報は
-    コマンド側（fw.d/ のスクリプトと /etc/activeban/fw-target.conf）に閉じ
-    込め、このデーモンは機種を知らない。
-    """
-
-    name = "external"
-
-    def __init__(self, log, policy):
-        self.log = log
-        self.ban_cmd = policy["ban_cmd"]
-        self.release_cmd = policy["release_cmd"]
-
-    def _run(self, cmd, args):
-        try:
-            r = subprocess.run([cmd] + args, capture_output=True, text=True,
-                               timeout=30)
-            self.log.write("fw_exec", cmd=cmd, args=args, rc=r.returncode,
-                           stderr=r.stderr.strip()[:200])
-            return r.returncode == 0
-        except Exception as e:
-            self.log.write("fw_exec_error", cmd=cmd, args=args,
-                           error=str(e)[:200])
-            return False
-
-    def ban(self, mac, ip, ttl):
-        return self._run(self.ban_cmd, [mac, ip or "", str(ttl)])
-
-    def release(self, mac, ip):
-        return self._run(self.release_cmd, [mac, ip or ""])
-
-
-def make_fw(log, policy):
-    return FwExternal(log, policy)
 
 
 # ---------------- Nextcloud Talk 通知（スプール付き） ----------------
@@ -293,30 +258,417 @@ class Talker:
             self._flush_locked()
 
 
+# ---------------- executor 登録表と共通操作契約 ----------------
+#
+# 独立 executor 方式（設計シート追補1〜3）:
+#   - 執行命令 bans[MAC][executor_id] が正本。外部執行に先立ち永続化し、
+#     保存に失敗したら外部執行せず旧確定状態を保持する（D01）。
+#   - executor スクリプトの共通契約:
+#       <command> ban|release <ip|mac> <target> [ttl_seconds]
+#       <command> check
+#     終了コード: 0=成功 / 3=非適用 / 4=確認不能 / その他=失敗。
+#     stdout の最終行に機械可読 JSON を出す（check は targets を含む）。
+#     ban/release は冪等。確認不能を成功としない。
+#   - 旧 ban_cmd/release_cmd のみの policy は、互換のため単一の
+#     legacy executor（既定 id "pihole"）として合成する。legacy は
+#     check を持たないため実状態は確認不能として扱い、applied
+#     キャッシュとの差分で冪等操作だけを行う。
+
+EXEC_OK = 0
+EXEC_NOT_APPLICABLE = 3
+EXEC_UNKNOWN = 4
+
+EXECUTOR_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+_DEFAULT_TARGET_TYPE = {"nft-wan": "ip"}
+
+
+def _norm_mac_list(values, what):
+    if values is None:
+        return []
+    if not isinstance(values, list):
+        raise ValueError("%s must be a list" % what)
+    out = []
+    for v in values:
+        m = norm_mac(v if isinstance(v, str) else "")
+        if not m:
+            raise ValueError("%s contains a bad MAC: %r" % (what, v))
+        if m not in out:
+            out.append(m)
+    return out
+
+
+def validate_executors(policy):
+    """policy の executors 登録表を検証して正規化する。
+
+    不正な設定の部分採用や暗黙の全許可へのフォールバックはしない
+    （D10）。ただし target_all の既定は暗黙の全許可（true）である
+    （2026-12-09 本人判断: 設定ミスで過激に動いて気づいてもらう）。
+    executors が無い旧 policy は ban_cmd/release_cmd から legacy
+    executor を1つ合成する（移行互換）。
+    """
+    raw = policy.get("executors")
+    if raw is None:
+        if policy.get("ban_cmd") and policy.get("release_cmd"):
+            eid = policy.get("legacy_executor", "pihole")
+            if not EXECUTOR_ID_RE.match(str(eid)):
+                raise ValueError("bad legacy_executor id: %r" % (eid,))
+            return {eid: {"enabled": True, "command": None, "legacy": True,
+                          "target_all": True, "include": [], "exclude": [],
+                          "target_type": "mac"}}
+        raise ValueError("policy has neither executors nor "
+                         "ban_cmd/release_cmd")
+    if not isinstance(raw, dict) or not raw:
+        raise ValueError("executors must be a non-empty object")
+    registry = {}
+    for eid, cfg in raw.items():
+        if not EXECUTOR_ID_RE.match(str(eid)):
+            raise ValueError("bad executor id: %r" % (eid,))
+        if not isinstance(cfg, dict):
+            raise ValueError("executors.%s must be an object" % eid)
+        unknown = set(cfg) - {"enabled", "command", "target_all",
+                              "include", "exclude", "target_type"}
+        if unknown:
+            raise ValueError("executors.%s has unknown keys: %s"
+                             % (eid, sorted(unknown)))
+        enabled = cfg.get("enabled", True)
+        target_all = cfg.get("target_all", True)  # 既定は暗黙の全許可
+        if not isinstance(enabled, bool) \
+                or not isinstance(target_all, bool):
+            raise ValueError("executors.%s enabled/target_all must be "
+                             "boolean" % eid)
+        command = cfg.get("command")
+        if enabled and (not isinstance(command, str)
+                        or not command.startswith("/")):
+            raise ValueError("executors.%s.command must be an absolute "
+                             "path" % eid)
+        if command is not None and (not isinstance(command, str)
+                                    or not command.startswith("/")):
+            raise ValueError("executors.%s.command must be an absolute "
+                             "path" % eid)
+        target_type = cfg.get(
+            "target_type", _DEFAULT_TARGET_TYPE.get(eid, "mac"))
+        if target_type not in ("mac", "ip"):
+            raise ValueError("executors.%s.target_type must be mac|ip"
+                             % eid)
+        registry[eid] = {
+            "enabled": enabled, "command": command, "legacy": False,
+            "target_all": target_all,
+            "include": _norm_mac_list(cfg.get("include"),
+                                      "executors.%s.include" % eid),
+            "exclude": _norm_mac_list(cfg.get("exclude"),
+                                      "executors.%s.exclude" % eid),
+            "target_type": target_type}
+    return registry
+
+
+class ExecutorRunner:
+    """登録 executor スクリプトを argv 実行する（shell 展開なし）。"""
+
+    def __init__(self, log, policy, registry):
+        self.log = log
+        self.policy = policy
+        self.registry = registry
+        self.timeout = float(policy.get("executor_timeout_seconds", 20))
+
+    def _run(self, argv, timeout):
+        try:
+            r = subprocess.run(argv, capture_output=True, text=True,
+                               timeout=max(1.0, timeout))
+        except Exception as e:
+            self.log.write("executor_exec_error", argv=argv,
+                           error=str(e)[:200])
+            return {"status": "failed", "error": str(e)[:200]}
+        payload = {}
+        for line in reversed(r.stdout.strip().splitlines()):
+            try:
+                payload = json.loads(line)
+                break
+            except ValueError:
+                continue
+        self.log.write("executor_exec", argv=argv, rc=r.returncode,
+                       stderr=r.stderr.strip()[:200])
+        if r.returncode == EXEC_OK:
+            return {"status": "ok", "payload": payload}
+        if r.returncode == EXEC_NOT_APPLICABLE:
+            return {"status": "not_applicable", "payload": payload}
+        if r.returncode == EXEC_UNKNOWN:
+            return {"status": "unknown", "payload": payload}
+        return {"status": "failed", "rc": r.returncode,
+                "error": (payload.get("error") or r.stderr.strip())[:200]}
+
+    def _legacy(self, op, target, ttl, ip_hint, timeout):
+        # 旧契約: ban(mac, ip, ttl) / release(mac, ip)。check は無い。
+        if op == "check":
+            return {"status": "unknown",
+                    "error": "legacy executor has no check"}
+        cmd = self.policy["ban_cmd" if op == "ban" else "release_cmd"]
+        args = [target, ip_hint or ""]
+        if op == "ban":
+            args.append(str(int(ttl)))
+        try:
+            r = subprocess.run([cmd] + args, capture_output=True,
+                               text=True, timeout=max(1.0, timeout))
+        except Exception as e:
+            self.log.write("executor_exec_error", argv=[cmd] + args,
+                           error=str(e)[:200])
+            return {"status": "failed", "error": str(e)[:200]}
+        self.log.write("executor_exec", argv=[cmd] + args,
+                       rc=r.returncode, stderr=r.stderr.strip()[:200])
+        if r.returncode == 0:
+            return {"status": "ok", "payload": {}}
+        return {"status": "failed", "rc": r.returncode,
+                "error": r.stderr.strip()[:200]}
+
+    def operate(self, executor_id, op, target_type, target, ttl=None,
+                ip_hint=None, timeout=None, command_override=None):
+        cfg = self.registry.get(executor_id) or {}
+        timeout = self.timeout if timeout is None else timeout
+        if cfg.get("legacy"):
+            return self._legacy(op, target, ttl, ip_hint, timeout)
+        command = command_override or cfg.get("command")
+        if not command:
+            return {"status": "failed",
+                    "error": "no command for executor %s" % executor_id}
+        argv = [command, op, target_type, target]
+        if op == "ban":
+            argv.append(str(int(ttl)))
+        return self._run(argv, timeout)
+
+    def check(self, executor_id, timeout=None, command_override=None):
+        cfg = self.registry.get(executor_id) or {}
+        timeout = self.timeout if timeout is None else timeout
+        if cfg.get("legacy"):
+            return {"status": "unknown",
+                    "error": "legacy executor has no check"}
+        command = command_override or cfg.get("command")
+        if not command:
+            return {"status": "failed",
+                    "error": "no command for executor %s" % executor_id}
+        res = self._run([command, "check"], timeout)
+        if res["status"] != "ok":
+            return res
+        targets = []
+        for t in (res.get("payload") or {}).get("targets", []):
+            if isinstance(t, dict) and t.get("type") in ("ip", "mac") \
+                    and t.get("value"):
+                targets.append({"type": t["type"],
+                                "value": str(t["value"]),
+                                "expires_at": t.get("expires_at")})
+        return {"status": "ok", "targets": targets}
+
+
+# ---------------- 読み取りコレクタ（同定・保護集合） ----------------
+
+_FRESH_NEIGH_STATES = {"REACHABLE", "DELAY", "PROBE", "NOARP", "PERMANENT"}
+
+
+def _norm_ip(text):
+    try:
+        return str(ipaddress.ip_address(str(text).strip()))
+    except ValueError:
+        return None
+
+
+class Collector:
+    """maia の neighbor / DHCP lease スナップショットを読む（読み取り専用）。
+
+    ファイルは外部コレクタ（collector/activeban-collect.sh）が
+    forced-command SSH で取得して原子的に置く。mtime が取得成功時刻
+    であり鮮度の正。鮮度切れの間は新規の MAC 不明 IP バンだけを止める。
+    """
+
+    def __init__(self, policy):
+        cfg = policy.get("collector") or {}
+        if not isinstance(cfg, dict):
+            raise ValueError("collector must be an object")
+        self.cfg = cfg
+        self.configured = bool(cfg.get("neigh_path")
+                               or cfg.get("lease_path"))
+        self.freshness = int(cfg.get("freshness_seconds", 900))
+        self.interfaces = cfg.get("interfaces") or {}
+        self.allowed_cidrs = []
+        for c in cfg.get("allowed_cidrs", []):
+            self.allowed_cidrs.append(
+                ipaddress.ip_network(str(c), strict=False))
+        self.static_protected = {_norm_ip(x) for x in
+                                 cfg.get("static_protected_ips", [])}
+        self.static_protected.discard(None)
+        self.static_map = {}
+        for ip, mac in (cfg.get("static_map") or {}).items():
+            nip, nmac = _norm_ip(ip), norm_mac(mac or "")
+            if nip and nmac:
+                self.static_map[nip] = nmac
+
+    def _read(self, path):
+        if not path:
+            return None, 0
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                mtime = int(os.fstat(f.fileno()).st_mtime)
+                return f.read(), mtime
+        except OSError:
+            return None, 0
+
+    def snapshot(self):
+        """{fresh: ip->mac, stale: ip->mac, mac_ips, mac_ips_all,
+        fetched_at, fresh_enough, configured} を返す。"""
+        fresh, stale = {}, {}
+        fetched = []
+        text, mtime = self._read(self.cfg.get("neigh_path"))
+        if text is not None:
+            fetched.append(mtime)
+            nets = {}
+            for dev, cidrs in self.interfaces.items():
+                nets[dev] = [ipaddress.ip_network(str(c), strict=False)
+                             for c in cidrs]
+            for line in text.splitlines():
+                parts = line.split()
+                if not parts:
+                    continue
+                dst = _norm_ip(parts[0])
+                if not dst:
+                    continue
+                dev = mac = None
+                states = set()
+                i = 1
+                while i < len(parts):
+                    if parts[i] == "dev" and i + 1 < len(parts):
+                        dev = parts[i + 1]
+                        i += 2
+                    elif parts[i] == "lladdr" and i + 1 < len(parts):
+                        mac = norm_mac(parts[i + 1])
+                        i += 2
+                    else:
+                        states.add(parts[i].upper())
+                        i += 1
+                if not mac:
+                    continue
+                addr = ipaddress.ip_address(dst)
+                if addr.is_link_local or addr.is_multicast \
+                        or addr.is_loopback or addr.is_unspecified:
+                    continue
+                if nets:
+                    if dev not in nets or not any(
+                            addr in n for n in nets[dev]):
+                        continue
+                if states & _FRESH_NEIGH_STATES:
+                    fresh[dst] = mac
+                    stale.pop(dst, None)
+                elif "STALE" in states and dst not in fresh:
+                    stale[dst] = mac
+        text, mtime = self._read(self.cfg.get("lease_path"))
+        if text is not None:
+            fetched.append(mtime)
+            for line in text.splitlines():
+                parts = line.split()
+                if len(parts) < 3:
+                    continue
+                try:
+                    expiry = int(parts[0])
+                except ValueError:
+                    continue
+                mac, ip = norm_mac(parts[1]), _norm_ip(parts[2])
+                if mac and ip and expiry > now() and ip not in fresh:
+                    fresh[ip] = mac
+        for ip, mac in self.static_map.items():
+            fresh.setdefault(ip, mac)
+        fetched_at = min(fetched) if fetched else 0
+        mac_ips, mac_ips_all = {}, {}
+        for ip, mac in fresh.items():
+            mac_ips.setdefault(mac, set()).add(ip)
+            mac_ips_all.setdefault(mac, set()).add(ip)
+        for ip, mac in stale.items():
+            mac_ips_all.setdefault(mac, set()).add(ip)
+        return {"fresh": fresh, "stale": stale, "mac_ips": mac_ips,
+                "mac_ips_all": mac_ips_all, "fetched_at": fetched_at,
+                "configured": self.configured,
+                "fresh_enough": bool(fetched) and
+                now() - fetched_at <= self.freshness
+                and fetched_at <= now() + 300}
+
+    def ip_allowed(self, ip):
+        if not self.allowed_cidrs:
+            return True
+        addr = ipaddress.ip_address(ip)
+        return any(addr in n for n in self.allowed_cidrs)
+
+
 # ---------------- 状態と権限判定 ----------------
 
-class State:
-    def __init__(self):
-        self.lock = threading.Lock()
-        self.data = load_json(STATE_PATH, {"bans": {}, "cooldowns": {}, "holds": {}})
-        for k in ("bans", "cooldowns", "holds", "history"):
-            self.data.setdefault(k, {})
+SCHEMA_VERSION = 2
 
-    def save(self):
+
+def _empty_state():
+    return {"schema": SCHEMA_VERSION, "bans": {}, "provisional": {},
+            "applied": {}, "cooldowns": {}, "holds": {}, "history": {}}
+
+
+def migrate_state(data, legacy_executor):
+    """旧形式 bans[MAC]=rec を bans[MAC][executor]=rec へ移行する。
+
+    origin・絶対期限・req・reason・evidence・verified 等はそのまま
+    保持し、期限のリセットや全 executor への複製はしない（C08）。
+    戻り値は (新データ, 移行したか)。
+    """
+    if not isinstance(data, dict):
+        return _empty_state(), False
+    if data.get("schema") == SCHEMA_VERSION:
+        out = _empty_state()
+        out.update(data)
+        return out, False
+    out = _empty_state()
+    for k in ("cooldowns", "holds", "history"):
+        if isinstance(data.get(k), dict):
+            out[k] = data[k]
+    for mac, rec in (data.get("bans") or {}).items():
+        nmac = norm_mac(mac or "")
+        if not nmac or not isinstance(rec, dict):
+            continue
+        rec = dict(rec)
+        rec.setdefault("mac", nmac)
+        rec.setdefault("gen", 1)
+        rec.setdefault("targets",
+                       [{"type": "mac", "value": nmac}])
+        out["bans"][nmac] = {legacy_executor: rec}
+    return out, True
+
+
+class State:
+    def __init__(self, legacy_executor="pihole"):
+        self.lock = threading.Lock()
+        raw = load_json(STATE_PATH, None)
+        self.data, migrated = migrate_state(
+            raw if raw is not None else _empty_state(), legacy_executor)
+        if migrated:
+            # 移行前バックアップを残してから原子的に保存する。
+            # 再実行可能: 移行済み state は schema で判別できる。
+            try:
+                if os.path.exists(STATE_PATH):
+                    with open(STATE_PATH, "rb") as f:
+                        blob = f.read()
+                    with open(STATE_PATH + ".v1.bak", "wb") as f:
+                        f.write(blob)
+                self.save_data(self.data)
+            except OSError:
+                pass
+
+    @staticmethod
+    def save_data(data):
         tmp = STATE_PATH + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(self.data, f, ensure_ascii=False, indent=1)
+            json.dump(data, f, ensure_ascii=False, indent=1)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, STATE_PATH)
-        # replace の永続化にはディレクトリ側の fsync が要る。これが無いと
-        # 電源断で save が巻き戻り、state の知らない BAN ルールが執行側に
-        # 孤児として残り得る（TTL 処理は state 駆動のため）。
+        # replace の永続化にはディレクトリ側の fsync が要る。
         dfd = os.open(os.path.dirname(STATE_PATH) or ".", os.O_RDONLY)
         try:
             os.fsync(dfd)
         finally:
             os.close(dfd)
+
+    def save(self):
+        self.save_data(self.data)
 
 
 def role_of(uid, policy):
@@ -335,165 +687,731 @@ class Daemon:
     def __init__(self, policy):
         self.policy = policy
         self.log = Log(LOG_PATH)
-        self.state = State()
-        self.fw = make_fw(self.log, policy)
+        self.registry = validate_executors(policy)
+        legacy = [eid for eid, c in self.registry.items()
+                  if c.get("legacy")]
+        self.state = State(legacy[0] if legacy else
+                           policy.get("legacy_executor", "pihole"))
+        self.runner = ExecutorRunner(self.log, policy, self.registry)
+        self.collector = Collector(policy)
         self.talker = Talker(self.log, policy.get("lang"))
         self.msg = MESSAGES[pick_lang(policy.get("lang"))]
-        self.protected = {m.upper() for m in policy.get("do_not_block", [])}
+        self.protected = {m.upper()
+                          for m in _norm_mac_list(
+                              policy.get("do_not_block"),
+                              "do_not_block")}
+        self.reconcile_interval = int(
+            policy.get("reconcile_interval_seconds", 60))
+        self.reconcile_budget = float(
+            policy.get("reconcile_budget_seconds", 25))
+        self.reconcile_max_ops = int(
+            policy.get("reconcile_max_ops", 20))
+        self._last_reconcile = 0
+        # 起動時に許可を失った命令を取り消し、実状態へ収束させる。
+        self._sweep_revoked()
+        self.reconcile()
 
-    # --- 内部操作（呼び出し側で権限判定済みであること） ---
+    # --- 許可判定（D10） ---
 
-    def _record_history(self, mac, event, **fields):
-        """端末ごとの履歴（LLM 検証への文脈供給用）。直近20件だけ保持する。"""
-        hist = self.state.data["history"].setdefault(mac, [])
+    def permitted(self, executor_id, mac):
+        cfg = self.registry.get(executor_id)
+        if not cfg or not cfg["enabled"]:
+            return False
+        if mac in self.protected:
+            return False
+        if mac in cfg["exclude"]:
+            return False
+        return cfg["target_all"] or mac in cfg["include"]
+
+    def allowed_executors(self, mac, requested=None):
+        """許可 executor 集合。明示指定は許可範囲との積集合。
+        未知の executor 指定はエラー（部分採用しない）。"""
+        if requested is None:
+            wanted = list(self.registry)
+        else:
+            if isinstance(requested, str):
+                requested = [requested]
+            if not isinstance(requested, list) or not all(
+                    isinstance(x, str) for x in requested):
+                raise ValueError("executors must be a list of ids")
+            unknown = [x for x in requested if x not in self.registry]
+            if unknown:
+                raise ValueError("unknown executor(s): %s" % unknown)
+            wanted = requested
+        return [eid for eid in wanted if self.permitted(eid, mac)]
+
+    def wan_protection_set(self, snap):
+        """WAN 保護集合（D02）: do_not_block + nft-wan 非許可 MAC の
+        既知 IP（STALE 含む）+ 静的 WAN 保護 IP。"""
+        protected_ips = set(self.collector.static_protected)
+        for mac, ips in snap["mac_ips_all"].items():
+            if mac in self.protected or not self.permitted("nft-wan", mac):
+                protected_ips |= ips
+        return protected_ips
+
+    # --- 永続化（D01: 保存成功後に確定状態へ切り替える） ---
+
+    def _commit(self, candidate):
+        try:
+            State.save_data(candidate)
+        except Exception as e:
+            self.log.write("state_save_failed", error=str(e)[:200])
+            return False
+        self.state.data = candidate
+        return True
+
+    def _candidate(self):
+        return copy.deepcopy(self.state.data)
+
+    @staticmethod
+    def _hist(data, mac, event, **fields):
+        hist = data["history"].setdefault(mac, [])
         rec = {"ts": now(), "event": event}
         rec.update(fields)
         hist.append(rec)
         del hist[:-20]
 
-    def _do_ban(self, mac, ip, origin, reason, trigger, ttl, evidence,
-                device=None):
-        st = self.state
-        tclass = self.policy.get("trigger_classes", {}).get(trigger, "normal")
+    def _targets_for(self, executor_id, mac, ip, snap):
+        cfg = self.registry[executor_id]
+        if cfg["target_type"] == "mac":
+            return [{"type": "mac", "value": mac}]
+        ips = set(snap["mac_ips"].get(mac, set()))
+        nip = _norm_ip(ip) if ip else None
+        if nip:
+            owner = snap["fresh"].get(nip)
+            # 検知時点の IP スナップショット。所有者が別 MAC に
+            # 変わっていたら入れない（新しい所有者を撃たない）。
+            if owner in (None, mac):
+                ips.add(nip)
+        return [{"type": "ip", "value": x} for x in sorted(ips)]
+
+    # --- cooldown / hold（既存規則を維持、C04） ---
+
+    def _apply_cooldown(self, data, mac, rec, released_by):
+        """解除受理に伴う cooldown を candidate へ適用する。
+        戻り値は hold 通知が要れば (count, device_name)。保存はしない
+        （命令削除と同じ永続化単位で呼び出し側が保存する）。"""
+        if rec.get("trigger_class") == "test":
+            self.log.write("cooldown_skipped_test", mac=mac,
+                           released_by=released_by)
+            return None
+        hours = self.policy.get("cooldown_hours", 24)
+        cd = data["cooldowns"].setdefault(mac, {})
+        key = rec.get("trigger_class", "normal")
+        prev = cd.get(key, {})
+        count = prev.get("count", 0) + 1
+        cd[key] = {"until": now() + hours * 3600,
+                   "released_by": released_by, "count": count}
+        if count >= self.policy.get("flap_threshold", 2):
+            data["holds"][mac] = {
+                "since": now(),
+                "reason": f"release repeated {count} times"}
+            self.log.write("hold_set", mac=mac, count=count)
+            return (count, (rec.get("device") or {}).get("name"))
+        return None
+
+    def _notify_hold(self, mac, hold_info):
+        if hold_info:
+            count, name = hold_info
+            self.talker.notify(self.msg["hold"].format(
+                label=device_label(mac, name), count=count))
+
+    def _machine_refusal(self, mac, tclass):
+        """機械 report に対する hold/cooldown 判定（既存規則）。"""
+        data = self.state.data
+        if mac in data["holds"]:
+            self.log.write("refuse_hold", mac=mac)
+            return {"ok": False, "error": "held for human judgement"}
+        cd = data["cooldowns"].get(mac, {})
+        if tclass == "test":
+            cd = {}
+        for cls, rec in cd.items():
+            if rec["until"] > now() and \
+                    SEVERITY.get(tclass, 1) <= SEVERITY.get(cls, 1):
+                self.log.write("refuse_cooldown", mac=mac,
+                               trigger_class=tclass, cooldown_class=cls)
+                return {"ok": False,
+                        "error": f"cooldown ({cls}) until {rec['until']}"}
+        return None
+
+    # --- 命令受付: BAN / report ---
+
+    def _accept_ban(self, mac, executor_ids, origin, reason, trigger,
+                    ttl, evidence, device, ip):
+        """命令を candidate へ適用し、保存成功後にリコンサイルする。
+        戻り値 dict は executor ごとの結果を含む。"""
+        snap = self.collector.snapshot()
+        tclass = self.policy.get("trigger_classes", {}).get(
+            trigger, "normal")
         report = {"ts": now(), "trigger": trigger,
                   "trigger_class": tclass, "reason": reason,
                   "evidence": evidence or {}}
-        rec = st.data["bans"].get(mac)
-        if rec:  # 重複バンは TTL 延長として扱う
-            new_exp = max(rec["expires_at"], now() + ttl)
-            # 執行側が自前で TTL を持つ方式（nft の timeout 等）では、
-            # state だけ伸ばすと実物が先に切れて乖離する。延長分で
-            # BAN コマンドを再実行して執行側の期限も揃える。再実行が
-            # 冪等でない方式でも、既存ルールの再追加はチェック付き
-            # no-op になる想定（fw.d の各ペアの契約）。
-            if not self.fw.ban(mac, ip or rec.get("ip", ""),
-                               int(new_exp - now())):
-                self.log.write("ban_extend_failed", mac=mac, origin=origin)
-                return {"ok": False, "error": "enforcement command failed"}
-            rec["expires_at"] = new_exp
-            # 追加報告は捨てない。報告リストと履歴に積み、検証側が
-            # エピソード全体を見られるようにする（従来は reason の
-            # 上書きだけで、証拠は初回のまま・履歴にも残らなかった）。
-            reports = rec.get("reports")
-            if reports is None:  # 旧形式のレコードは初回報告を復元して種にする
-                reports = [{"ts": rec.get("banned_at", now()),
-                            "trigger": rec.get("trigger", ""),
-                            "trigger_class": rec.get("trigger_class",
-                                                     "normal"),
-                            "reason": rec.get("reason", ""),
-                            "evidence": rec.get("evidence", {})}]
-                rec["reports"] = reports
-            seen_triggers = {r.get("trigger", "") for r in reports}
-            max_sev = max(
-                (SEVERITY.get(r.get("trigger_class", "normal"), 1)
-                 for r in reports), default=1)
-            reports.append(report)
-            del reports[:-10]  # 際限なく育てない（新しい方を最大10件）
-            rec["reason"] = reason
-            if evidence:
-                rec["evidence"] = evidence
-            self._record_history(mac, "report", trigger=trigger,
-                                 trigger_class=tclass, origin=origin,
-                                 reason=reason)
-            # 再検証のキューし直しは、判定済みの機械バンに限る。
-            # 条件は「まだ見ていない種類の報告」か「これまでの最重を
-            # 超えるクラスの報告」。同一種類・同等以下は静かに積むだけ。
-            # 回数は policy の上限で止め、LLM の暴走と通知の氾濫を防ぐ。
-            if rec.get("origin") == "machine" and tclass != "test" \
-                    and rec.get("verified") is not None:
-                different = trigger not in seen_triggers
-                heavier = SEVERITY.get(tclass, 1) > max_sev
-                if different or heavier:
-                    cap = int(self.policy.get("max_auto_reverify", 1))
-                    count = int(rec.get("reverify_count", 0))
-                    if count < cap:
-                        rec["verified"] = None
-                        rec["reverify_count"] = count + 1
-                        self.log.write("auto_reverify_queued", mac=mac,
-                                       trigger=trigger,
-                                       trigger_class=tclass,
-                                       different=different, heavier=heavier)
-                    else:
-                        self.log.write("auto_reverify_capped", mac=mac,
-                                       trigger=trigger,
-                                       trigger_class=tclass)
-            self.log.write("ban_extend", mac=mac, origin=origin,
-                           expires_at=rec["expires_at"])
-            st.save()
-            return {"ok": True, "result": "extended", "expires_at": rec["expires_at"]}
-        rec = {"mac": mac, "ip": ip, "origin": origin, "reason": reason,
-               "trigger": trigger, "trigger_class": tclass,
-               "banned_at": now(), "expires_at": now() + ttl,
-               "verified": None, "evidence": evidence or {},
-               "reports": [report], "reverify_count": 0,
-               "device": device or {},
-               "req": uuid.uuid4().hex[:12]}
-        if not self.fw.ban(mac, ip, ttl):
-            self.log.write("ban_failed", mac=mac, origin=origin,
-                           trigger=trigger, reason=reason, req=rec["req"])
-            return {"ok": False, "error": "enforcement command failed",
-                    "req": rec["req"]}
-        st.data["bans"][mac] = rec
-        self._record_history(mac, "ban", trigger=trigger,
-                             trigger_class=tclass, origin=origin,
-                             reason=reason)
-        st.save()
-        self.log.write("ban", mac=mac, ip=ip, origin=origin, trigger=trigger,
-                       reason=reason, ttl=ttl, req=rec["req"])
-        return {"ok": True, "result": "banned", "expires_at": rec["expires_at"],
-                "req": rec["req"]}
+        data = self._candidate()
+        cmds = data["bans"].setdefault(mac, {})
+        results = {}
+        created = False
+        episode_req = uuid.uuid4().hex[:12]
+        for eid in executor_ids:
+            rec = cmds.get(eid)
+            if rec and rec["expires_at"] <= now():
+                rec = None
+                cmds.pop(eid, None)
+            if origin == "human":
+                # 人間引継ぎ: 置換する。max は取らず、旧機械命令は
+                # 破棄して復活させない（C02）。
+                cmds[eid] = {
+                    "mac": mac, "executor": eid, "ip": ip,
+                    "origin": "human", "reason": reason,
+                    "trigger": trigger, "trigger_class": tclass,
+                    "banned_at": now(), "expires_at": now() + ttl,
+                    "verified": None, "evidence": evidence or {},
+                    "reports": [report], "reverify_count": 0,
+                    "device": device or {}, "req": episode_req, "gen": 1,
+                    "targets": self._targets_for(eid, mac, ip, snap)}
+                results[eid] = "replaced" if rec else "banned"
+                created = created or not rec
+            elif rec and rec.get("origin") == "human":
+                # 機械 report は有効な human BAN を変更しない。
+                results[eid] = "human_ban_kept"
+            elif rec:
+                # 同一機械 BAN の反復報告: 既存の延長規則（max）を維持。
+                rec["expires_at"] = max(rec["expires_at"], now() + ttl)
+                reports = rec.get("reports")
+                if reports is None:
+                    reports = [{"ts": rec.get("banned_at", now()),
+                                "trigger": rec.get("trigger", ""),
+                                "trigger_class": rec.get(
+                                    "trigger_class", "normal"),
+                                "reason": rec.get("reason", ""),
+                                "evidence": rec.get("evidence", {})}]
+                    rec["reports"] = reports
+                seen = {r.get("trigger", "") for r in reports}
+                max_sev = max(
+                    (SEVERITY.get(r.get("trigger_class", "normal"), 1)
+                     for r in reports), default=1)
+                reports.append(report)
+                del reports[:-10]
+                rec["reason"] = reason
+                if evidence:
+                    rec["evidence"] = evidence
+                if ip:
+                    rec["ip"] = ip
+                # 対象 IP は追加のみ（観測欠落で消さない、C06）
+                have = {(t["type"], t["value"])
+                        for t in rec.get("targets", [])}
+                for t in self._targets_for(eid, mac, ip, snap):
+                    if (t["type"], t["value"]) not in have:
+                        rec.setdefault("targets", []).append(t)
+                if tclass != "test" and rec.get("verified") is not None:
+                    different = trigger not in seen
+                    heavier = SEVERITY.get(tclass, 1) > max_sev
+                    if different or heavier:
+                        cap = int(self.policy.get(
+                            "max_auto_reverify", 1))
+                        count = int(rec.get("reverify_count", 0))
+                        if count < cap:
+                            rec["verified"] = None
+                            rec["reverify_count"] = count + 1
+                            rec["gen"] = int(rec.get("gen", 1)) + 1
+                            self.log.write(
+                                "auto_reverify_queued", mac=mac,
+                                executor=eid, trigger=trigger)
+                        else:
+                            self.log.write(
+                                "auto_reverify_capped", mac=mac,
+                                executor=eid, trigger=trigger)
+                results[eid] = "extended"
+            else:
+                cmds[eid] = {
+                    "mac": mac, "executor": eid, "ip": ip,
+                    "origin": origin, "reason": reason,
+                    "trigger": trigger, "trigger_class": tclass,
+                    "banned_at": now(), "expires_at": now() + ttl,
+                    "verified": None, "evidence": evidence or {},
+                    "reports": [report], "reverify_count": 0,
+                    "device": device or {}, "req": episode_req, "gen": 1,
+                    "targets": self._targets_for(eid, mac, ip, snap)}
+                results[eid] = "banned"
+                created = True
+        if not cmds:
+            data["bans"].pop(mac, None)
+        self._hist(data, mac, "ban" if created else "report",
+                   trigger=trigger, trigger_class=tclass,
+                   origin=origin, reason=reason,
+                   executors=executor_ids)
+        if not self._commit(data):
+            return {"ok": False, "error": "state save failed; "
+                    "command not accepted", "accepted": []}
+        for eid, result in results.items():
+            self.log.write("ban_accepted", mac=mac, ip=ip, executor=eid,
+                           origin=origin, trigger=trigger,
+                           result=result)
+        recon = self.reconcile(executor_ids)
+        partial = any(v["status"] in ("partial", "failed", "unknown")
+                      for v in recon.values())
+        expires = max((self.state.data["bans"].get(mac, {})
+                       .get(eid, {}).get("expires_at", 0)
+                       for eid in executor_ids), default=0)
+        return {"ok": True,
+                "result": "banned" if created else
+                ("extended" if "extended" in results.values()
+                 else "kept"),
+                "accepted": executor_ids, "executors": results,
+                "reconcile": recon, "partial": partial,
+                "applied": not partial, "expires_at": expires,
+                "req": episode_req}
 
-    def _do_release(self, mac, released_by, reason):
-        st = self.state
-        rec = st.data["bans"].get(mac)
-        if not rec:
+    def _accept_provisional(self, ip, origin, reason, trigger, ttl,
+                            evidence, device):
+        """MAC 不明 IP の暫定執行（nft-wan のみ、§2/D02/D03）。"""
+        nip = _norm_ip(ip)
+        if not nip:
+            return {"ok": False, "error": "bad ip"}
+        if "nft-wan" not in self.registry \
+                or not self.registry["nft-wan"]["enabled"]:
+            return {"ok": False,
+                    "error": "nft-wan executor is not enabled"}
+        snap = self.collector.snapshot()
+        if not snap["configured"] or not snap["fresh_enough"]:
+            # 守るべき相手が見えていない状態で撃たない。
+            self.log.write("refuse_provisional_stale", ip=nip)
+            return {"ok": False, "error": "collector stale or "
+                    "unconfigured; provisional ban refused"}
+        if not self.collector.ip_allowed(nip):
+            return {"ok": False, "error": "ip outside allowed CIDRs"}
+        if nip in self.wan_protection_set(snap):
+            self.log.write("refuse_provisional_protected", ip=nip)
+            return {"ok": False, "error": "protected ip"}
+        owner = snap["fresh"].get(nip)
+        if owner:
+            # 同定できた: 通常の MAC 命令へ回す。
+            return None  # 呼び出し側が MAC 経路へ切り替える合図
+        tclass = self.policy.get("trigger_classes", {}).get(
+            trigger, "normal")
+        data = self._candidate()
+        existing = None
+        for pid, rec in data["provisional"].items():
+            if rec["ip"] == nip and rec["expires_at"] > now():
+                existing = (pid, rec)
+                break
+        if existing:
+            pid, rec = existing
+            if origin == "human":
+                rec.update({"origin": "human",
+                            "expires_at": now() + ttl,
+                            "reason": reason, "trigger": trigger,
+                            "trigger_class": tclass,
+                            "req": uuid.uuid4().hex[:12], "gen": 1})
+                result = "replaced"
+            elif rec.get("origin") == "human":
+                result = "human_ban_kept"
+            else:
+                rec["expires_at"] = max(rec["expires_at"], now() + ttl)
+                result = "extended"
+            req = rec["req"]
+        else:
+            pid = uuid.uuid4().hex[:12]
+            req = uuid.uuid4().hex[:12]
+            data["provisional"][pid] = {
+                "id": pid, "ip": nip, "executor": "nft-wan",
+                "origin": origin, "reason": reason, "trigger": trigger,
+                "trigger_class": tclass, "banned_at": now(),
+                "expires_at": now() + ttl, "verified": None,
+                "evidence": evidence or {}, "device": device or {},
+                "req": req, "gen": 1,
+                "targets": [{"type": "ip", "value": nip}]}
+            result = "banned"
+        if not self._commit(data):
+            return {"ok": False, "error": "state save failed; "
+                    "command not accepted", "accepted": []}
+        self.log.write("provisional_accepted", ip=nip, origin=origin,
+                       trigger=trigger, result=result)
+        recon = self.reconcile(["nft-wan"])
+        partial = recon["nft-wan"]["status"] in (
+            "partial", "failed", "unknown")
+        return {"ok": True, "result": result, "provisional": True,
+                "accepted": ["nft-wan"], "reconcile": recon,
+                "partial": partial, "applied": not partial,
+                "req": req}
+
+    # --- 命令受付: 解除 ---
+
+    def _accept_release(self, mac, executor_ids, released_by, reason,
+                        apply_cooldown=True):
+        """命令削除＋cooldown を同一永続化単位で保存し、リコンサイル。
+        executor_ids=None は対象 MAC の全 executor（個別判定済み）。"""
+        data = self._candidate()
+        cmds = data["bans"].get(mac, {})
+        targets = [eid for eid in (executor_ids
+                                   if executor_ids is not None
+                                   else list(cmds)) if eid in cmds]
+        if not targets:
             return {"ok": False, "error": "not banned"}
-        if not self.fw.release(mac, rec.get("ip")):
-            self.log.write("release_failed", mac=mac,
-                           released_by=released_by, reason=reason)
-            return {"ok": False, "error": "enforcement command failed"}
-        del st.data["bans"][mac]
-        self._record_history(mac, "release", by=released_by,
-                             trigger=rec.get("trigger"),
-                             reason=reason)
-        st.save()
-        self.log.write("release", mac=mac, released_by=released_by,
-                       origin_was=rec["origin"], reason=reason)
-        return {"ok": True, "result": "released", "origin_was": rec["origin"]}
+        removed = {eid: cmds.pop(eid) for eid in targets}
+        if not cmds:
+            data["bans"].pop(mac, None)
+        hold_info = None
+        if apply_cooldown and released_by in ("llm", "human"):
+            # 複数 executor 解除でも flap count は1エピソード分（C04）。
+            rep = next(iter(removed.values()))
+            hold_info = self._apply_cooldown(data, mac, rep, released_by)
+        self._hist(data, mac, "release", by=released_by,
+                   trigger=next(iter(removed.values())).get("trigger"),
+                   reason=reason, executors=targets)
+        if not self._commit(data):
+            return {"ok": False, "error": "state save failed; "
+                    "release not accepted"}
+        self._notify_hold(mac, hold_info)
+        for eid in targets:
+            self.log.write("release_accepted", mac=mac, executor=eid,
+                           released_by=released_by,
+                           origin_was=removed[eid].get("origin"),
+                           reason=reason)
+        recon = self.reconcile(targets)
+        partial = any(v["status"] in ("partial", "failed", "unknown")
+                      for v in recon.values())
+        return {"ok": True, "result": "released", "released": targets,
+                "origin_was": next(iter(removed.values())).get("origin"),
+                "reconcile": recon, "partial": partial,
+                "applied": not partial}
 
-    def _set_cooldown(self, mac, rec, released_by):
-        if rec.get("trigger_class") == "test":
-            # 動作確認カナリアは繰り返し実行できることが要件なので、
-            # クールダウンも flap カウントも付けない。
-            self.log.write("cooldown_skipped_test", mac=mac,
-                           released_by=released_by)
-            return
-        hours = self.policy.get("cooldown_hours", 24)
-        cd = self.state.data["cooldowns"].setdefault(mac, {})
-        key = rec["trigger_class"]
-        prev = cd.get(key, {})
-        count = prev.get("count", 0) + 1
-        cd[key] = {"until": now() + hours * 3600, "released_by": released_by,
-                   "count": count}
-        if count >= self.policy.get("flap_threshold", 2):
-            self.state.data["holds"][mac] = {
-                "since": now(), "reason": f"release repeated {count} times"}
-            self.log.write("hold_set", mac=mac, count=count)
-            self.talker.notify(
-                self.msg["hold"].format(
-                    label=device_label(
-                        mac, (rec.get("device") or {}).get("name")),
-                    count=count))
-        self.state.save()
+    # --- リコンサイラ（C05/D04/D05） ---
 
-    # --- コマンド処理（role は SO_PEERCRED 由来） ---
+    def _desired_targets(self, executor_id, snap):
+        """有効命令から望ましい対象集合を計算する。
+        戻り値 {(type, value): {expires_at, ip_hint}}。共有対象は
+        和集合・最長絶対期限（C06）。"""
+        desired = {}
+        data = self.state.data
+        protection = self.wan_protection_set(snap) \
+            if executor_id == "nft-wan" else set()
+
+        def add(rec):
+            if rec["expires_at"] <= now():
+                return
+            for t in rec.get("targets", []):
+                if t["type"] == "ip" and t["value"] in protection:
+                    # 保護判明対象は全所有者を通じて除外（D02）。
+                    self.log.write("desired_protected_excluded",
+                                   executor=executor_id, ip=t["value"])
+                    continue
+                key = (t["type"], t["value"])
+                cur = desired.get(key)
+                if cur is None or rec["expires_at"] > cur["expires_at"]:
+                    desired[key] = {
+                        "expires_at": rec["expires_at"],
+                        "ip_hint": rec.get("ip") or
+                        (t["value"] if t["type"] == "ip" else None)}
+
+        for cmds in data["bans"].values():
+            rec = cmds.get(executor_id)
+            if rec:
+                add(rec)
+        for rec in data["provisional"].values():
+            if rec.get("executor") == executor_id:
+                add(rec)
+        return desired
+
+    def reconcile(self, executor_ids=None):
+        """executor ごとに desired と actual を比較して収束させる。
+        check 失敗を空集合にしない。部分成功を維持し、失敗した
+        方式・対象だけ次回再試行する。直列処理・件数/時間予算付き。"""
+        if executor_ids is None:
+            executor_ids = list(self.registry)
+            for eid in self.state.data["applied"]:
+                if eid not in executor_ids:
+                    executor_ids.append(eid)
+        snap = self.collector.snapshot()
+        results = {}
+        deadline = time.monotonic() + self.reconcile_budget
+        ops_left = self.reconcile_max_ops
+        applied_changed = False
+        for eid in executor_ids:
+            cfg = self.registry.get(eid)
+            applied_entry = self.state.data["applied"].setdefault(
+                eid, {"command": (cfg or {}).get("command"),
+                      "targets": {}})
+            if cfg and cfg.get("command"):
+                applied_entry["command"] = cfg["command"]
+            cache = applied_entry.setdefault("targets", {})
+            desired = self._desired_targets(eid, snap)
+            # actual の確認。check 不可なら applied キャッシュを
+            # 既知の管理対象として使い、未知の対象は消さない（D04）。
+            remaining = deadline - time.monotonic()
+            check = self.runner.check(
+                eid, timeout=min(self.runner.timeout,
+                                 max(1.0, remaining)),
+                command_override=applied_entry.get("command"))
+            unknown = check["status"] != "ok"
+            if not unknown:
+                actual = {(t["type"], t["value"]): t
+                          for t in check["targets"]}
+                # キャッシュを実状態へ同期（期限は既知分を保持）
+                new_cache = {}
+                for key, t in actual.items():
+                    k = "%s:%s" % key
+                    prev = cache.get(k, {})
+                    new_cache[k] = {
+                        "expires_at": t.get("expires_at")
+                        or prev.get("expires_at"),
+                        "status": prev.get("status", "ok")}
+                if new_cache != cache:
+                    applied_entry["targets"] = cache = new_cache
+                    applied_changed = True
+            else:
+                actual = {}
+                for k, v in cache.items():
+                    ttype, _, value = k.partition(":")
+                    actual[(ttype, value)] = {
+                        "type": ttype, "value": value,
+                        "expires_at": v.get("expires_at")}
+            # 操作列: 解除を先に（期限切れ・人間の解除を優先、C09）
+            ops = []
+            for key in sorted(set(actual) - set(desired)):
+                ops.append(("release", key, None))
+            for key in sorted(desired):
+                want = desired[key]
+                k = "%s:%s" % key
+                cached = cache.get(k, {})
+                if key not in actual:
+                    if cached.get("status") == "not_applicable" \
+                            and cached.get("expires_at") == \
+                            want["expires_at"]:
+                        continue
+                    ops.append(("ban", key, want))
+                elif cached.get("expires_at") is not None and \
+                        abs(cached["expires_at"]
+                            - want["expires_at"]) > 120:
+                    # 対象不変でも期限短縮・延長を反映（D05）
+                    ops.append(("ban", key, want))
+            # check 確認不能そのものは部分成功ではない（legacy /
+            # pihole のように check を持たない executor が常時
+            # partial になるのを避ける）。確認不能であることは
+            # check フィールドに残し、操作の成否で判定する。
+            status = "partial" if check["status"] == "failed" \
+                else "applied"
+            done = failed = 0
+            for op, key, want in ops:
+                if ops_left <= 0 or time.monotonic() >= deadline:
+                    status = "partial"
+                    break
+                ops_left -= 1
+                ttype, value = key
+                k = "%s:%s" % key
+                if op == "ban":
+                    # 外部コマンド直前に残存 TTL を再計算（D05）。
+                    # 命令が既に消えていたら撃たない。
+                    current = self._desired_targets(eid, snap).get(key)
+                    if current is None:
+                        continue
+                    ttl = int(current["expires_at"] - now())
+                    if ttl <= 0:
+                        continue
+                    res = self.runner.operate(
+                        eid, "ban", ttype, value, ttl=ttl,
+                        ip_hint=current.get("ip_hint"),
+                        timeout=min(self.runner.timeout,
+                                    max(1.0, deadline
+                                        - time.monotonic())),
+                        command_override=applied_entry.get("command"))
+                    if res["status"] == "ok":
+                        cache[k] = {"expires_at":
+                                    current["expires_at"],
+                                    "status": "ok"}
+                        done += 1
+                        applied_changed = True
+                    elif res["status"] == "not_applicable":
+                        cache[k] = {"expires_at":
+                                    current["expires_at"],
+                                    "status": "not_applicable"}
+                        done += 1
+                        applied_changed = True
+                    else:
+                        failed += 1
+                        self.log.write("reconcile_ban_failed",
+                                       executor=eid, target=k,
+                                       error=res.get("error"))
+                else:
+                    res = self.runner.operate(
+                        eid, "release", ttype, value,
+                        timeout=min(self.runner.timeout,
+                                    max(1.0, deadline
+                                        - time.monotonic())),
+                        command_override=applied_entry.get("command"))
+                    if res["status"] in ("ok", "not_applicable"):
+                        cache.pop(k, None)
+                        done += 1
+                        applied_changed = True
+                    else:
+                        failed += 1
+                        self.log.write("reconcile_release_failed",
+                                       executor=eid, target=k,
+                                       error=res.get("error"))
+            if failed:
+                status = "partial" if done else "failed"
+            elif status == "applied" and ops and done < len(ops):
+                status = "partial"
+            results[eid] = {"status": status, "ops": len(ops),
+                            "done": done, "failed": failed,
+                            "check": check["status"]}
+        if applied_changed:
+            # applied はキャッシュ。保存失敗でもメモリ上の値を保持し、
+            # 次回 check / 再試行で収束させる。
+            try:
+                State.save_data(self.state.data)
+            except Exception as e:
+                self.log.write("applied_save_failed",
+                               error=str(e)[:200])
+        self._last_reconcile = now()
+        return results
+
+    # --- 許可喪失の取消・対象更新・暫定合流（tick 内） ---
+
+    def _sweep_revoked(self):
+        """無効化・除外・do_not_block 追加で許可を失った命令を取り消す。
+        再許可しても旧命令は復活しない（D10 本人承認）。"""
+        data = self._candidate()
+        removed = []
+        for mac in list(data["bans"]):
+            for eid in list(data["bans"][mac]):
+                if not self.permitted(eid, mac):
+                    del data["bans"][mac][eid]
+                    removed.append((mac, eid))
+            if not data["bans"][mac]:
+                del data["bans"][mac]
+        if removed and self._commit(data):
+            for mac, eid in removed:
+                self.log.write("command_revoked_permission",
+                               mac=mac, executor=eid)
+        return [eid for _mac, eid in removed]
+
+    def _refresh_and_merge(self, snap):
+        """nft-wan 対象 IP の追加・明示的再帰属での削除と、暫定 IP の
+        MAC 合流（D03）。観測欠落だけでは削除しない。"""
+        data = self._candidate()
+        changed = False
+        protection = self.wan_protection_set(snap)
+        for mac, cmds in data["bans"].items():
+            rec = cmds.get("nft-wan")
+            if not rec or rec["expires_at"] <= now():
+                continue
+            have = {t["value"] for t in rec.get("targets", [])
+                    if t["type"] == "ip"}
+            for ip in snap["mac_ips"].get(mac, set()):
+                if ip not in have and ip not in protection:
+                    rec.setdefault("targets", []).append(
+                        {"type": "ip", "value": ip})
+                    changed = True
+                    self.log.write("target_ip_added", mac=mac, ip=ip)
+            kept = []
+            for t in rec.get("targets", []):
+                if t["type"] == "ip":
+                    owner = snap["fresh"].get(t["value"])
+                    if (owner and owner != mac) \
+                            or t["value"] in protection:
+                        changed = True
+                        self.log.write("target_ip_removed", mac=mac,
+                                       ip=t["value"], owner=owner)
+                        continue
+                kept.append(t)
+            rec["targets"] = kept
+        # 暫定合流
+        for pid in list(data["provisional"]):
+            rec = data["provisional"][pid]
+            if rec["expires_at"] <= now():
+                continue
+            mac = snap["fresh"].get(rec["ip"])
+            if not mac:
+                continue
+            del data["provisional"][pid]
+            changed = True
+            if mac in self.protected \
+                    or not self.permitted("nft-wan", mac) \
+                    or rec["ip"] in protection:
+                self.log.write("provisional_dropped_protected",
+                               ip=rec["ip"], mac=mac)
+                continue
+            if rec["origin"] == "machine":
+                # cooldown/hold を合流で迂回させない（D03）
+                refusal = self._machine_refusal(
+                    mac, rec.get("trigger_class", "normal"))
+                if refusal:
+                    self.log.write("provisional_dropped_cooldown",
+                                   ip=rec["ip"], mac=mac)
+                    continue
+            cmds = data["bans"].setdefault(mac, {})
+            existing = cmds.get("nft-wan")
+            if existing and existing["expires_at"] <= now():
+                existing = None
+                cmds.pop("nft-wan", None)
+            if existing and existing.get("origin") == "human" \
+                    and rec["origin"] != "human":
+                self.log.write("provisional_dropped_human",
+                               ip=rec["ip"], mac=mac)
+                continue
+            if existing and rec["origin"] == "human":
+                # 人間引継ぎ。元の絶対期限を維持し新規 TTL にしない。
+                cmds["nft-wan"] = {
+                    "mac": mac, "executor": "nft-wan", "ip": rec["ip"],
+                    "origin": "human", "reason": rec["reason"],
+                    "trigger": rec["trigger"],
+                    "trigger_class": rec["trigger_class"],
+                    "banned_at": rec["banned_at"],
+                    "expires_at": rec["expires_at"],
+                    "verified": None, "evidence": rec.get("evidence", {}),
+                    "reports": [], "reverify_count": 0,
+                    "device": rec.get("device", {}),
+                    "req": rec["req"], "gen": rec.get("gen", 1),
+                    "targets": self._targets_for(
+                        "nft-wan", mac, rec["ip"], snap)}
+            elif existing:
+                existing["expires_at"] = max(existing["expires_at"],
+                                             rec["expires_at"])
+                have = {t["value"] for t in existing.get("targets", [])}
+                for t in self._targets_for("nft-wan", mac, rec["ip"],
+                                           snap):
+                    if t["value"] not in have:
+                        existing.setdefault("targets", []).append(t)
+            else:
+                cmds["nft-wan"] = {
+                    "mac": mac, "executor": "nft-wan", "ip": rec["ip"],
+                    "origin": rec["origin"], "reason": rec["reason"],
+                    "trigger": rec["trigger"],
+                    "trigger_class": rec["trigger_class"],
+                    "banned_at": rec["banned_at"],
+                    "expires_at": rec["expires_at"],
+                    "verified": None, "evidence": rec.get("evidence", {}),
+                    "reports": [], "reverify_count": 0,
+                    "device": rec.get("device", {}),
+                    "req": rec["req"], "gen": rec.get("gen", 1),
+                    "targets": self._targets_for(
+                        "nft-wan", mac, rec["ip"], snap)}
+            self._hist(data, mac, "provisional_merged", ip=rec["ip"],
+                       origin=rec["origin"])
+            self.log.write("provisional_merged", ip=rec["ip"], mac=mac)
+            if not cmds:
+                data["bans"].pop(mac, None)
+        if changed:
+            self._commit(data)
+        return changed
+
+    # --- コマンド処理（role は SO_PEERCRED 由来、C03） ---
 
     def handle(self, role, msg):
         cmd = msg.get("cmd")
         if role is None:
             return {"ok": False, "error": "unknown caller"}
         if cmd == "status":
-            return {"ok": True, "bans": list(self.state.data["bans"].values()),
+            bans = []
+            for mac, cmds in self.state.data["bans"].items():
+                for eid, rec in cmds.items():
+                    entry = dict(rec)
+                    entry["executor"] = eid
+                    bans.append(entry)
+            return {"ok": True, "bans": bans,
+                    "provisional": list(
+                        self.state.data["provisional"].values()),
+                    "applied": self.state.data["applied"],
                     "cooldowns": self.state.data["cooldowns"],
                     "holds": self.state.data["holds"],
                     "history": self.state.data["history"]}
@@ -501,200 +1419,359 @@ class Daemon:
             if role not in ("llm", "human"):
                 return {"ok": False, "error": "forbidden"}
             pend = []
-            for r in self.state.data["bans"].values():
-                if r["origin"] == "machine" and r["verified"] is None:
-                    rec = dict(r)
-                    rec["history"] = list(
-                        self.state.data["history"].get(r["mac"], []))
-                    pend.append(rec)
+            for mac, cmds in self.state.data["bans"].items():
+                for eid, rec in cmds.items():
+                    if rec["origin"] == "machine" \
+                            and rec.get("verified") is None \
+                            and rec["expires_at"] > now():
+                        entry = dict(rec)
+                        entry["executor"] = eid
+                        entry["history"] = list(
+                            self.state.data["history"].get(mac, []))
+                        pend.append(entry)
             return {"ok": True, "pending": pend}
         if cmd in ("report", "ban"):
+            # 機械は report のみ、LLM は report/ban とも不可（C03）。
+            if role == "llm":
+                self.log.write("refuse_llm_report_ban", cmd=cmd)
+                return {"ok": False,
+                        "error": "llm cannot report or ban"}
+            if cmd == "ban" and role != "human":
+                return {"ok": False,
+                        "error": "manual ban is human only"}
+            if role not in ("machine", "human"):
+                return {"ok": False, "error": "forbidden"}
             return self._cmd_ban(role, msg, cmd)
         if cmd == "release":
+            if role == "machine":
+                return {"ok": False, "error": "machine cannot release"}
+            if role not in ("llm", "human"):
+                return {"ok": False, "error": "forbidden"}
             return self._cmd_release(role, msg)
         if cmd == "verdict":
+            if role != "llm":
+                return {"ok": False, "error": "llm only"}
             return self._cmd_verdict(role, msg)
         if cmd == "unhold":
             if role != "human":
                 return {"ok": False, "error": "human only"}
             mac = norm_mac(msg.get("mac", ""))
-            self.state.data["holds"].pop(mac, None)
-            self.state.data["cooldowns"].pop(mac, None)
-            self.state.save()
+            data = self._candidate()
+            data["holds"].pop(mac, None)
+            data["cooldowns"].pop(mac, None)
+            if not self._commit(data):
+                return {"ok": False, "error": "state save failed"}
             self.log.write("unhold", mac=mac)
             return {"ok": True}
         if cmd == "reverify":
-            # 人間だけが要求できる再検証。判定済みフラグを外して
-            # pending に戻し、検証ループに拾い直させる。プロンプトや
-            # プロファイルを直した後に、同じバンで効き目を確認する用。
             if role != "human":
                 return {"ok": False, "error": "human only"}
             mac = norm_mac(msg.get("mac", ""))
-            rec = self.state.data["bans"].get(mac or "")
-            if not rec:
+            data = self._candidate()
+            cmds = data["bans"].get(mac or "", {})
+            machine = {eid: r for eid, r in cmds.items()
+                       if r["origin"] == "machine"}
+            if not cmds:
                 return {"ok": False, "error": "not banned"}
-            if rec["origin"] != "machine":
-                return {"ok": False, "error": "only machine bans are verified"}
-            rec["verified"] = None
-            self.state.save()
+            if not machine:
+                return {"ok": False,
+                        "error": "only machine bans are verified"}
+            for rec in machine.values():
+                rec["verified"] = None
+                rec["gen"] = int(rec.get("gen", 1)) + 1
+            if not self._commit(data):
+                return {"ok": False, "error": "state save failed"}
             self.log.write("reverify_requested", mac=mac)
             return {"ok": True, "result": "reverify queued"}
         return {"ok": False, "error": f"unknown cmd {cmd}"}
 
+    def _requested_executors(self, msg):
+        if msg.get("executors") is not None:
+            return msg["executors"]
+        if msg.get("executor") is not None:
+            return [msg["executor"]]
+        return None
+
     def _cmd_ban(self, role, msg, cmd):
-        # 識別子は device {mac, ip, name} の複合形式でも受け付ける
-        # （知っているものを全部。トップレベルの mac/ip が優先）。
         device = msg.get("device") or {}
         if not isinstance(device, dict):
             device = {}
         mac = norm_mac(msg.get("mac") or device.get("mac") or "")
         ip = msg.get("ip") or device.get("ip")
         name = device.get("name")
-        if not mac:
-            if cmd == "report" and (ip or name):
-                # MAC が確定しない報告はバンできない（推定 MAC で掛けない）。
-                # 記録と通知だけして人間の判断に回す。
-                self.log.write("report_unresolved", ip=ip, name=name,
-                               trigger=msg.get("trigger"),
-                               reason=msg.get("reason", ""), role=role)
-                self.talker.notify(
-                    self.msg["unresolved"].format(
-                        ip=ip, name=name, trigger=msg.get("trigger"),
-                        reason=msg.get("reason", "")))
-                return {"ok": False,
-                        "error": "identity unresolved: no mac to enforce"}
-            return {"ok": False, "error": "bad mac"}
-        reported_device = {"mac": mac, "ip": ip, "name": name}
-        if mac in self.protected:
-            self.log.write("refuse_protected", mac=mac, role=role)
-            return {"ok": False, "error": "protected mac (do_not_block)"}
-        trigger = msg.get("trigger", "manual" if cmd == "ban" else "behavior")
-        tclass = self.policy.get("trigger_classes", {}).get(trigger, "normal")
-        if cmd == "ban" and role != "human":
-            return {"ok": False, "error": "manual ban is human only"}
-        if role == "machine":
-            if mac in self.state.data["holds"]:
-                self.log.write("refuse_hold", mac=mac)
-                return {"ok": False, "error": "held for human judgement"}
-            cd = self.state.data["cooldowns"].get(mac, {})
-            if tclass == "test":
-                cd = {}  # カナリアは動作確認用: 既存クールダウンに邪魔されない
-            for cls, rec in cd.items():
-                if rec["until"] > now() and \
-                        SEVERITY.get(tclass, 1) <= SEVERITY.get(cls, 1):
-                    self.log.write("refuse_cooldown", mac=mac,
-                                   trigger_class=tclass, cooldown_class=cls)
-                    return {"ok": False,
-                            "error": f"cooldown ({cls}) until {rec['until']}"}
+        trigger = msg.get("trigger",
+                          "manual" if cmd == "ban" else "behavior")
+        tclass = self.policy.get("trigger_classes", {}).get(
+            trigger, "normal")
         try:
             ttl = int(msg.get("ttl") or
                       self.policy.get("default_ttl_seconds", 21600))
         except (TypeError, ValueError):
             return {"ok": False, "error": "bad ttl"}
-        # 検知器の申告 TTL はそのまま信用しない。policy の範囲に丸める
-        # （巨大 TTL による事実上の恒久 BAN と、短すぎる無意味な BAN の防止）。
         ttl = max(int(self.policy.get("min_ttl_seconds", 60)),
-                  min(ttl, int(self.policy.get("max_ttl_seconds", 604800))))
-        res = self._do_ban(mac, ip, role, msg.get("reason", ""),
-                           trigger, ttl, msg.get("evidence"),
-                           device=reported_device)
+                  min(ttl, int(self.policy.get("max_ttl_seconds",
+                                                 604800))))
+        reported_device = {"mac": mac, "ip": ip, "name": name}
+        if not mac:
+            # MAC 不明: IP があれば暫定執行（nft-wan のみ）。
+            # 名前だけでは執行しない（推定 MAC で掛けない）。
+            if ip:
+                res = self._accept_provisional(
+                    ip, role, msg.get("reason", ""), trigger, ttl,
+                    msg.get("evidence"), reported_device)
+                if res is not None:
+                    if res.get("result") == "banned" \
+                            and role == "machine":
+                        self.talker.notify(
+                            self.msg["banned"].format(
+                                label="provisional [%s]" % ip, ip=ip,
+                                trigger=trigger,
+                                reason=msg.get("reason", "")))
+                    return res
+                # 同定できた: MAC 経路へ落とす
+                mac = self.collector.snapshot()["fresh"].get(
+                    _norm_ip(ip))
+                reported_device["mac"] = mac
+            if not mac:
+                if cmd == "report" and (ip or name):
+                    self.log.write("report_unresolved", ip=ip, name=name,
+                                   trigger=trigger,
+                                   reason=msg.get("reason", ""),
+                                   role=role)
+                    self.talker.notify(
+                        self.msg["unresolved"].format(
+                            ip=ip, name=name, trigger=trigger,
+                            reason=msg.get("reason", "")))
+                    return {"ok": False, "error": "identity "
+                            "unresolved: no mac to enforce"}
+                return {"ok": False, "error": "bad mac"}
+        if mac in self.protected:
+            self.log.write("refuse_protected", mac=mac, role=role)
+            return {"ok": False, "error": "protected mac (do_not_block)"}
+        if role == "machine":
+            refusal = self._machine_refusal(mac, tclass)
+            if refusal:
+                return refusal
+        try:
+            executor_ids = self.allowed_executors(
+                mac, self._requested_executors(msg))
+        except ValueError as e:
+            return {"ok": False, "error": str(e)}
+        if not executor_ids:
+            # 空集合は警告のみ（執行しない）。
+            self.log.write("warn_no_permitted_executor", mac=mac,
+                           role=role)
+            return {"ok": False, "result": "warn_only",
+                    "error": "no permitted executor for this device"}
+        res = self._accept_ban(mac, executor_ids, role,
+                               msg.get("reason", ""), trigger, ttl,
+                               msg.get("evidence"), reported_device, ip)
         if res.get("result") == "banned" and role == "machine":
             self.talker.notify(
                 self.msg["banned"].format(
                     label=device_label(mac, name), ip=ip,
                     trigger=trigger, reason=msg.get("reason", "")))
+        if res.get("partial"):
+            self.talker.notify(self.msg["partial"].format(
+                label=device_label(mac, name)))
         return res
 
     def _cmd_release(self, role, msg):
         mac = norm_mac(msg.get("mac", ""))
+        ip = msg.get("ip")
+        if not mac and ip:
+            # IP 指定解除: 記録済み暫定レコード、または記録済み
+            # 対象 IP を持つ命令だけを対象にする。現在の帰属だけで
+            # 別 MAC の BAN を解除しない（§2/E07）。
+            nip = _norm_ip(ip)
+            prov = [pid for pid, r in
+                    self.state.data["provisional"].items()
+                    if r["ip"] == nip]
+            if prov:
+                if role == "llm" and any(
+                        self.state.data["provisional"][p]["origin"]
+                        == "human" for p in prov):
+                    return {"ok": False, "error": "llm cannot release "
+                            "a human ban"}
+                data = self._candidate()
+                removed = [data["provisional"].pop(p) for p in prov]
+                if not self._commit(data):
+                    return {"ok": False, "error": "state save failed"}
+                recon = self.reconcile(["nft-wan"])
+                return {"ok": True, "result": "released",
+                        "provisional": True, "reconcile": recon,
+                        "partial": recon["nft-wan"]["status"] in (
+                            "partial", "failed", "unknown")}
+            owners = [m for m, cmds in self.state.data["bans"].items()
+                      for r in cmds.values()
+                      if any(t["type"] == "ip" and t["value"] == nip
+                             for t in r.get("targets", []))]
+            owners = sorted(set(owners))
+            if len(owners) != 1:
+                return {"ok": False, "error": "ip release ambiguous "
+                        "or unknown; specify mac"}
+            mac = owners[0]
         if not mac:
             return {"ok": False, "error": "bad mac"}
-        rec = self.state.data["bans"].get(mac)
-        if not rec:
+        cmds = self.state.data["bans"].get(mac, {})
+        if not cmds:
             return {"ok": False, "error": "not banned"}
-        if role == "machine":
-            return {"ok": False, "error": "machine cannot release"}
-        if role == "llm" and rec["origin"] == "human":
-            self.log.write("refuse_llm_release_human", mac=mac)
-            return {"ok": False, "error": "llm cannot release a human ban"}
-        res = self._do_release(mac, role, msg.get("reason", ""))
-        if res.get("ok") and role in ("llm", "human"):
-            self._set_cooldown(mac, rec, role)
+        requested = self._requested_executors(msg)
+        if requested is not None:
+            if isinstance(requested, str):
+                requested = [requested]
+            unknown = [x for x in requested if x not in self.registry]
+            if unknown:
+                return {"ok": False,
+                        "error": "unknown executor(s): %s" % unknown}
+            targets = [eid for eid in requested if eid in cmds]
+        else:
+            # 省略時は対象 MAC の全 executor を個別判定（D07）。
+            targets = list(cmds)
+        if role == "llm":
+            human = [eid for eid in targets
+                     if cmds[eid]["origin"] == "human"]
+            targets = [eid for eid in targets
+                       if cmds[eid]["origin"] != "human"]
+            if human and not targets:
+                self.log.write("refuse_llm_release_human", mac=mac)
+                return {"ok": False,
+                        "error": "llm cannot release a human ban"}
+        if not targets:
+            return {"ok": False, "error": "not banned"}
+        rep = cmds[targets[0]]
+        res = self._accept_release(mac, targets, role,
+                                   msg.get("reason", ""))
+        if res.get("ok"):
             self.talker.notify(
                 self.msg["released"].format(
                     label=device_label(
-                        mac, (rec.get("device") or {}).get("name")),
-                    role=role, origin=rec["origin"],
-                    reason=rec["reason"]))
+                        mac, (rep.get("device") or {}).get("name")),
+                    role=role, origin=rep["origin"],
+                    reason=rep["reason"]))
         return res
 
     def _cmd_verdict(self, role, msg):
-        if role != "llm":
-            return {"ok": False, "error": "llm only"}
         mac = norm_mac(msg.get("mac", ""))
-        rec = self.state.data["bans"].get(mac) if mac else None
-        if not rec:
+        cmds = self.state.data["bans"].get(mac or "", {})
+        if not cmds:
             return {"ok": False, "error": "not banned"}
-        if rec["origin"] != "machine":
-            return {"ok": False, "error": "verdict applies to machine bans only"}
+        req = msg.get("req")
+        gen = msg.get("gen")
+        if not req:
+            # 古い verdict が新しい BAN・人間引継ぎに当たるのを防ぐ
+            # ため、req/世代の照合を必須にする（C07/D06）。
+            return {"ok": False,
+                    "error": "verdict requires req (episode id)"}
+        requested = self._requested_executors(msg)
+        targets = []
+        for eid, rec in cmds.items():
+            if requested is not None and eid not in requested:
+                continue
+            if rec["origin"] != "machine":
+                continue
+            if rec.get("req") != req:
+                continue
+            if gen is not None and int(rec.get("gen", 1)) != int(gen):
+                continue
+            targets.append(eid)
+        if not targets:
+            self.log.write("refuse_stale_verdict", mac=mac, req=req)
+            return {"ok": False, "error": "stale verdict: no matching "
+                    "machine ban episode"}
         verdict = msg.get("verdict")
         reason = msg.get("reason", "")
         history_based = bool(msg.get("history_based"))
+        rep = cmds[targets[0]]
         if verdict == "release":
-            res = self._do_release(mac, "llm", "verdict: " + reason)
+            res = self._accept_release(mac, targets, "llm",
+                                       "verdict: " + reason)
             if res.get("ok"):
-                self._set_cooldown(mac, rec, "llm")
                 self.log.write("verdict_release", mac=mac, reason=reason,
-                               history_based=history_based)
+                               history_based=history_based,
+                               executors=targets)
                 template = ("verdict_release_history" if history_based
                             else "verdict_release")
                 self.talker.notify(
                     self.msg[template].format(
                         label=device_label(
-                            mac, (rec.get("device") or {}).get("name")),
-                        detected=rec["reason"], reason=reason))
+                            mac, (rep.get("device") or {}).get("name")),
+                        detected=rep["reason"], reason=reason))
             return res
         if verdict == "keep":
-            rec["verified"] = {"by": "llm", "at": now(), "reason": reason}
-            self._record_history(mac, "verdict_keep",
-                                 trigger=rec.get("trigger"), reason=reason)
-            self.state.save()
-            self.log.write("verdict_keep", mac=mac, reason=reason)
+            # keep は命令の新規作成や TTL 延長をしない。
+            data = self._candidate()
+            for eid in targets:
+                data["bans"][mac][eid]["verified"] = {
+                    "by": "llm", "at": now(), "reason": reason}
+            self._hist(data, mac, "verdict_keep",
+                       trigger=rep.get("trigger"), reason=reason)
+            if not self._commit(data):
+                return {"ok": False, "error": "state save failed"}
+            self.log.write("verdict_keep", mac=mac, reason=reason,
+                           executors=targets)
             self.talker.notify(
                 self.msg["verdict_keep"].format(
                     label=device_label(
-                        mac, (rec.get("device") or {}).get("name")),
-                    detected=rec["reason"], reason=reason,
-                    expires=rec["expires_at"]))
-            return {"ok": True, "result": "kept"}
+                        mac, (rep.get("device") or {}).get("name")),
+                    detected=rep["reason"], reason=reason,
+                    expires=rep["expires_at"]))
+            return {"ok": True, "result": "kept", "executors": targets}
         return {"ok": False, "error": "bad verdict"}
 
-    # --- TTL 満了の自動解除 ---
+    # --- TTL 満了・定期処理 ---
 
     def tick(self):
-        st = self.state
-        expired = [m for m, r in st.data["bans"].items()
-                   if r["expires_at"] <= now()]
-        for mac in expired:
-            rec = st.data["bans"].get(mac)
-            res = self._do_release(mac, "system-ttl", "ttl expired")
-            if res.get("ok"):
-                self.talker.notify(
-                    self.msg["ttl_expired"].format(
-                        label=device_label(
-                            mac, ((rec or {}).get("device")
-                                  or {}).get("name")),
-                        origin=rec["origin"] if rec else "?"))
+        snap = self.collector.snapshot()
+        self._refresh_and_merge(snap)
+        revoked = self._sweep_revoked()
+        # TTL 満了は命令削除（cooldown は付かない、既存規則）。
+        data = self._candidate()
+        expired = []
+        for mac in list(data["bans"]):
+            for eid in list(data["bans"][mac]):
+                rec = data["bans"][mac][eid]
+                if rec["expires_at"] <= now():
+                    expired.append((mac, eid, rec))
+                    del data["bans"][mac][eid]
+            if not data["bans"][mac]:
+                del data["bans"][mac]
+        expired_prov = []
+        for pid in list(data["provisional"]):
+            if data["provisional"][pid]["expires_at"] <= now():
+                expired_prov.append(data["provisional"].pop(pid))
         # クールダウンの掃除
-        for mac in list(st.data["cooldowns"]):
-            cd = st.data["cooldowns"][mac]
+        for mac in list(data["cooldowns"]):
+            cd = data["cooldowns"][mac]
             for cls in list(cd):
                 if cd[cls]["until"] <= now():
                     del cd[cls]
             if not cd:
-                del st.data["cooldowns"][mac]
-        if expired:
-            st.save()
+                del data["cooldowns"][mac]
+        if expired or expired_prov:
+            if self._commit(data):
+                notified = set()
+                for mac, eid, rec in expired:
+                    self.log.write("ttl_expired", mac=mac, executor=eid,
+                                   origin=rec.get("origin"))
+                    if mac not in notified:
+                        notified.add(mac)
+                        self.talker.notify(
+                            self.msg["ttl_expired"].format(
+                                label=device_label(
+                                    mac, ((rec.get("device") or {})
+                                          .get("name"))),
+                                origin=rec.get("origin")))
+                for rec in expired_prov:
+                    self.log.write("ttl_expired_provisional",
+                                   ip=rec["ip"])
+        affected = revoked + [eid for _m, eid, _r in expired]
+        if expired_prov:
+            affected.append("nft-wan")
+        if affected:
+            self.reconcile(sorted(set(affected)))
+        elif now() - self._last_reconcile >= self.reconcile_interval:
+            self.reconcile()
         self.talker.flush()
 
 
@@ -722,7 +1799,7 @@ def serve(policy):
     os.chmod(SOCK_PATH, 0o660)
     srv.listen(16)
     srv.settimeout(1.0)
-    daemon.log.write("daemon_start", backend=daemon.fw.name)
+    daemon.log.write("daemon_start", executors=sorted(daemon.registry))
     last_tick = 0
     while True:
         try:
@@ -1013,7 +2090,12 @@ def verify_loop(once=False):
                 return
             time.sleep(30)
             continue
+        episodes = {}
         for rec in res.get("pending", []):
+            key = (rec["mac"], rec.get("req"), rec.get("gen", 1))
+            episodes.setdefault(key, []).append(rec)
+        for (mac_key, req_key, gen_key), recs in episodes.items():
+            rec = recs[0]
             reported = rec.get("device") or {}
             profile, id_source, candidates = resolve_profile(
                 profiles, rec["mac"], rec.get("ip"),
@@ -1044,6 +2126,8 @@ def verify_loop(once=False):
                     out = json.loads(resp.read().decode())
                 verdict = json.loads(out["choices"][0]["message"]["content"])
                 call({"cmd": "verdict", "mac": rec["mac"],
+                      "req": req_key, "gen": gen_key,
+                      "executors": [r["executor"] for r in recs],
                       "verdict": verdict.get("verdict", "keep"),
                       "reason": str(verdict.get("reason", ""))[:500],
                       "history_based": bool(verdict.get("history_based"))})
@@ -1077,16 +2161,20 @@ def main():
     p.add_argument("--reason", default="")
     p.add_argument("--ttl", type=int)
     p.add_argument("--evidence")
+    p.add_argument("--executor", action="append", dest="executors")
     p.add_argument("--json-stdin", action="store_true",
                    help="read the event as one JSON object from stdin")
     p = sub.add_parser("ban")
-    p.add_argument("mac")
+    p.add_argument("mac", nargs="?")
     p.add_argument("--ip")
     p.add_argument("--reason", default="")
     p.add_argument("--ttl", type=int)
+    p.add_argument("--executor", action="append", dest="executors")
     p = sub.add_parser("release")
-    p.add_argument("mac")
+    p.add_argument("mac", nargs="?")
+    p.add_argument("--ip")
     p.add_argument("--reason", default="")
+    p.add_argument("--executor", action="append", dest="executors")
     sub.add_parser("status")
     p = sub.add_parser("unhold")
     p.add_argument("mac")
@@ -1106,7 +2194,7 @@ def main():
     msg = {"cmd": args.sub}
     if args.sub in ("report", "ban"):
         msg.update({"mac": args.mac, "ip": args.ip, "reason": args.reason,
-                    "ttl": args.ttl})
+                    "ttl": args.ttl, "executors": args.executors})
         if args.sub == "report":
             msg["trigger"] = args.trigger
             if args.name:
@@ -1116,13 +2204,15 @@ def main():
             if args.json_stdin:
                 ev = json.load(sys.stdin)
                 for k in ("mac", "ip", "trigger", "reason", "ttl",
-                          "evidence", "device"):
+                          "evidence", "device", "executors", "executor"):
                     if ev.get(k) is not None:
                         msg[k] = ev[k]
     elif args.sub in ("release", "unhold", "reverify"):
         msg["mac"] = args.mac
         if args.sub == "release":
             msg["reason"] = args.reason
+            msg["ip"] = args.ip
+            msg["executors"] = args.executors
     print(json.dumps(call(msg), ensure_ascii=False, indent=1))
 
 

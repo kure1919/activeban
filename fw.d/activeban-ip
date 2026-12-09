@@ -1,0 +1,275 @@
+#!/usr/bin/env python3
+# activeban executor: nft-wan (IP forward drop on the gateway).
+#
+# UNVERIFIED ON REAL HARDWARE. This script has not been run against a
+# live maia/electra (OpenWrt) yet: nft syntax, chain priority vs fw4,
+# flowtable/HW offload interaction, NAT/NAT66 address matching, and
+# element timeout update behaviour all need the electra bench first.
+# Use ACTIVEBAN_DRY_RUN=1 to see the exact nft commands it would run.
+#
+# Contract:  activeban-ip ban|release ip <IP> [ttl_seconds]
+#            activeban-ip check
+# Exit codes: 0 = success, 3 = not applicable, 4 = unknown,
+#             other = failure. Last stdout line is machine-readable JSON.
+#
+# Two modes:
+# - Local mode (runs on the gateway, e.g. as an SSH forced command):
+#   ACTIVEBAN_NFT_LOCAL=1. If SSH_ORIGINAL_COMMAND is set it is parsed
+#   and validated as the argv (forced-command pattern); the client's
+#   requested command is never executed as shell.
+# - SSH mode (runs on the daemon host): reads NFT_HOST / NFT_USER /
+#   NFT_KEY from /etc/activeban/fw-target.conf (parsed, not executed)
+#   and forwards the operation to the gateway's forced command.
+#   The key must be separate from kick/lease/neigh keys.
+#
+# Local-mode configuration (environment, set in the forced-command
+# wrapper or init script on the gateway):
+#   ACTIVEBAN_WAN_IFACE       WAN egress interface name (required;
+#                             the physical device, e.g. eth1 -- the
+#                             DSA CPU port must not be a bridge member,
+#                             but as a match interface it is whatever
+#                             device actually carries WAN traffic)
+#   ACTIVEBAN_ALLOWED_CIDRS   space-separated CIDRs a ban target must
+#                             belong to (required; fail closed)
+#   ACTIVEBAN_PROTECTED_IPS   space-separated IPs never banned here
+#   ACTIVEBAN_NFT_GRACE       seconds added to the daemon TTL for the
+#                             nft element timeout (default 300). The
+#                             daemon owns the absolute deadline; the
+#                             element timeout is only a self-release
+#                             backstop if the daemon dies.
+#   ACTIVEBAN_DRY_RUN=1       print nft commands, change nothing.
+#
+# Structure owned by this script (fw4 tables are never touched):
+#   table inet activeban_wan
+#     set banned4 { type ipv4_addr; flags timeout; }
+#     set banned6 { type ipv6_addr; flags timeout; }
+#     chain forward { type filter hook forward priority -10;
+#                     policy accept; }
+#       ip  saddr @banned4 oifname <wan> drop
+#       ip  daddr @banned4 iifname <wan> drop
+#       ip6 saddr @banned6 oifname <wan> drop
+#       ip6 daddr @banned6 iifname <wan> drop
+# If the table vanished (gateway reboot / fw4 reload side effects),
+# it is recreated and the recreation is reported in the JSON payload;
+# the daemon's reconciler re-applies the full desired set via check.
+# Router input/output and same-L2 lateral traffic are out of scope.
+import ipaddress
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+
+TABLE = "activeban_wan"
+CONF_PATH = os.environ.get("ACTIVEBAN_TARGET_CONF",
+                           "/etc/activeban/fw-target.conf")
+
+
+def emit(status, code, **fields):
+    rec = {"status": status}
+    rec.update(fields)
+    print(json.dumps(rec))
+    return code
+
+
+def parse_argv(argv):
+    """Validate the common contract. Returns (op, ip, ttl) or raises."""
+    if not argv:
+        raise ValueError("no operation")
+    op = argv[0]
+    if op == "check":
+        if len(argv) != 1:
+            raise ValueError("check takes no arguments")
+        return op, None, None
+    if op not in ("ban", "release"):
+        raise ValueError("unknown operation %r" % op)
+    if op == "ban" and len(argv) != 4:
+        raise ValueError("usage: ban ip <IP> <ttl>")
+    if op == "release" and len(argv) != 3:
+        raise ValueError("usage: release ip <IP>")
+    if argv[1] != "ip":
+        raise ValueError("unsupported target type %r" % argv[1])
+    addr = ipaddress.ip_address(argv[2])  # rejects CIDR / junk
+    if addr.is_link_local or addr.is_multicast or addr.is_loopback \
+            or addr.is_unspecified:
+        raise ValueError("target ip not ban-able: %s" % addr)
+    ttl = None
+    if op == "ban":
+        ttl = int(argv[3])
+        if ttl <= 0 or ttl > 604800:
+            raise ValueError("bad ttl")
+    return op, addr, ttl
+
+
+def guard(addr):
+    cidrs = os.environ.get("ACTIVEBAN_ALLOWED_CIDRS", "").split()
+    if not cidrs:
+        raise ValueError("ACTIVEBAN_ALLOWED_CIDRS not configured "
+                         "(fail closed)")
+    nets = [ipaddress.ip_network(c, strict=False) for c in cidrs]
+    if not any(addr in n for n in nets):
+        raise ValueError("ip %s outside allowed CIDRs" % addr)
+    protected = {str(ipaddress.ip_address(x)) for x in
+                 os.environ.get("ACTIVEBAN_PROTECTED_IPS", "").split()}
+    if str(addr) in protected:
+        raise ValueError("ip %s is statically protected" % addr)
+
+
+class Nft:
+    def __init__(self):
+        self.dry = os.environ.get("ACTIVEBAN_DRY_RUN") == "1"
+        self.commands = []
+
+    def run(self, args, check=True):
+        self.commands.append("nft " + " ".join(args))
+        if self.dry:
+            return ""
+        r = subprocess.run(["nft"] + args, capture_output=True,
+                           text=True, timeout=10)
+        if check and r.returncode != 0:
+            raise RuntimeError("nft %s failed: %s"
+                               % (" ".join(args), r.stderr.strip()[:200]))
+        return r.stdout
+
+    def table_exists(self):
+        if self.dry:
+            return False
+        r = subprocess.run(["nft", "list", "table", "inet", TABLE],
+                           capture_output=True, text=True, timeout=10)
+        return r.returncode == 0
+
+    def ensure_structure(self, wan):
+        """Create table/sets/chain/rules if missing. Returns recreated."""
+        if self.table_exists():
+            return False
+        self.run(["add", "table", "inet", TABLE])
+        self.run(["add", "set", "inet", TABLE, "banned4",
+                  "{ type ipv4_addr; flags timeout; }"])
+        self.run(["add", "set", "inet", TABLE, "banned6",
+                  "{ type ipv6_addr; flags timeout; }"])
+        self.run(["add", "chain", "inet", TABLE, "forward",
+                  "{ type filter hook forward priority -10; "
+                  "policy accept; }"])
+        for fam, setname in (("ip", "banned4"), ("ip6", "banned6")):
+            self.run(["add", "rule", "inet", TABLE, "forward",
+                      fam, "saddr", "@" + setname,
+                      "oifname", wan, "drop"])
+            self.run(["add", "rule", "inet", TABLE, "forward",
+                      fam, "daddr", "@" + setname,
+                      "iifname", wan, "drop"])
+        return True
+
+
+def local_main(op, addr, ttl):
+    wan = os.environ.get("ACTIVEBAN_WAN_IFACE", "")
+    if not wan or not re.match(r"^[A-Za-z0-9_.-]+$", wan):
+        return emit("failed", 1, error="ACTIVEBAN_WAN_IFACE not set "
+                    "or invalid")
+    nft = Nft()
+    try:
+        if op in ("ban", "release"):
+            guard(addr)
+        recreated = nft.ensure_structure(wan)
+        setname = "banned4" if addr and addr.version == 4 else "banned6"
+        if op == "ban":
+            grace = int(os.environ.get("ACTIVEBAN_NFT_GRACE", "300"))
+            # delete-then-add: re-adding an existing element does not
+            # refresh its timeout on older kernels.
+            nft.run(["delete", "element", "inet", TABLE, setname,
+                     "{ %s }" % addr], check=False)
+            nft.run(["add", "element", "inet", TABLE, setname,
+                     "{ %s timeout %ds }" % (addr, ttl + grace)])
+            return emit("ok", 0, op=op, target=str(addr),
+                        recreated=recreated, dry_run=nft.dry,
+                        commands=nft.commands if nft.dry else None)
+        if op == "release":
+            nft.run(["delete", "element", "inet", TABLE, setname,
+                     "{ %s }" % addr], check=False)
+            return emit("ok", 0, op=op, target=str(addr),
+                        recreated=recreated, dry_run=nft.dry,
+                        commands=nft.commands if nft.dry else None)
+        # check: enumerate managed elements with remaining timeouts
+        targets = []
+        if not nft.dry:
+            import time
+            grace = int(os.environ.get("ACTIVEBAN_NFT_GRACE", "300"))
+            for name in ("banned4", "banned6"):
+                out = nft.run(["list", "set", "inet", TABLE, name])
+                for m in re.finditer(
+                        r"([0-9a-fA-F:.]+)(?:\s+timeout\s+"
+                        r"(\d+)([smhd]))?", out):
+                    ip = m.group(1)
+                    try:
+                        ipaddress.ip_address(ip)
+                    except ValueError:
+                        continue
+                    expires = None
+                    if m.group(2):
+                        mult = {"s": 1, "m": 60, "h": 3600,
+                                "d": 86400}[m.group(3)]
+                        expires = int(time.time()) \
+                            + int(m.group(2)) * mult - grace
+                    targets.append({"type": "ip", "value": ip,
+                                    "expires_at": expires})
+        return emit("ok", 0, targets=targets, recreated=recreated,
+                    dry_run=nft.dry,
+                    commands=nft.commands if nft.dry else None)
+    except Exception as e:
+        return emit("failed", 1, error=str(e)[:200])
+
+
+def ssh_main(argv):
+    conf = {}
+    try:
+        with open(CONF_PATH, encoding="utf-8") as f:
+            for line in f:
+                m = re.match(r"^(NFT_[A-Z_]+)\s*=\s*(.*)$", line.strip())
+                if m:
+                    conf[m.group(1)] = m.group(2).strip().strip("'\"")
+    except OSError as e:
+        return emit("failed", 1, error="cannot read %s: %s"
+                    % (CONF_PATH, e))
+    host, user, key = (conf.get("NFT_HOST"), conf.get("NFT_USER"),
+                       conf.get("NFT_KEY"))
+    if not (host and user and key):
+        return emit("failed", 1,
+                    error="NFT_HOST/NFT_USER/NFT_KEY not configured")
+    remote = " ".join(shlex.quote(a) for a in argv)
+    try:
+        r = subprocess.run(
+            ["ssh", "-i", key, "-o", "BatchMode=yes",
+             "-o", "StrictHostKeyChecking=yes",
+             "-o", "ConnectTimeout=5", "%s@%s" % (user, host),
+             "--", remote],
+            capture_output=True, text=True, timeout=25)
+    except Exception as e:
+        return emit("failed", 1, error=str(e)[:200])
+    sys.stdout.write(r.stdout)
+    if r.stderr:
+        sys.stderr.write(r.stderr)
+    return r.returncode
+
+
+def main(argv):
+    # Forced-command pattern: the gateway-side authorized_keys entry
+    # runs this script; the client's request arrives in
+    # SSH_ORIGINAL_COMMAND and is parsed/validated, never shelled.
+    original = os.environ.get("SSH_ORIGINAL_COMMAND")
+    if original is not None:
+        try:
+            argv = shlex.split(original)
+        except ValueError:
+            return emit("failed", 64, error="unparseable command")
+        os.environ["ACTIVEBAN_NFT_LOCAL"] = "1"
+    try:
+        op, addr, ttl = parse_argv(argv)
+    except Exception as e:
+        return emit("failed", 64, error=str(e)[:200])
+    if os.environ.get("ACTIVEBAN_NFT_LOCAL") == "1":
+        return local_main(op, addr, ttl)
+    return ssh_main(argv)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

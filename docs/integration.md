@@ -748,3 +748,114 @@ canary in a reason string.
    DNS observation point and the probe will not fire. A device that
    cannot issue an arbitrary DNS query (most IoT appliances) cannot
    probe by itself; probe from a general-purpose device instead.
+
+---
+
+## 7. Independent executors (current architecture)
+
+Enforcement is no longer a single ban/release pair. The daemon owns
+**commands** — one per (MAC, executor) — as the source of truth,
+persists a command before any external execution, and reconciles
+each registered executor's desired target set against its actual
+state. Partial failure across executors keeps the successful
+defences and retries only the failures; there is no whole-set
+rollback. A human ban replaces a machine ban outright (no expiry
+max, no revival of the old machine ban). Release is command
+deletion; re-ban suppression stays with the existing cooldown/hold
+rules. Roles are enforced per operation: machine = report only,
+LLM = release/keep of machine bans only (verdicts must carry the
+episode `req`/`gen` from `pending`), human = ban/release/unhold.
+
+### Executor registry (`policy.json`)
+
+```json
+{
+  "executors": {
+    "pihole":     {"enabled": true,
+                   "command": "/usr/local/sbin/activeban-pihole"},
+    "nft-wan":    {"enabled": true,
+                   "command": "/usr/local/sbin/activeban-ip"},
+    "flint-kick": {"enabled": false,
+                   "command": "/usr/local/sbin/activeban-flint"}
+  },
+  "collector": {
+    "neigh_path": "/var/lib/activeban/router_neigh.txt",
+    "lease_path": "/var/lib/activeban/dhcp.leases",
+    "freshness_seconds": 900,
+    "allowed_cidrs": ["192.168.20.0/24"],
+    "static_protected_ips": ["192.168.20.1"]
+  }
+}
+```
+
+Per executor: `enabled`, `command` (absolute path), `target_all`
+(default **true** — an omitted value allows every device, so a
+configuration mistake acts loudly rather than silently doing
+nothing), `include`, `exclude` (exclude always wins).
+`do_not_block` wins over every executor. Invalid registry entries
+are rejected whole; there is no partial adoption or fallback.
+Disabling an executor, excluding a device, or adding it to
+`do_not_block` cancels its commands and releases the physical
+state; re-permitting never revives an old command. Keep an
+executor's definition until its residual bans are released.
+
+A policy with only the legacy `ban_cmd`/`release_cmd` pair still
+works: it is synthesised as one legacy executor (id `pihole`,
+override with `legacy_executor`) without `check`, reconciled from
+the daemon's applied cache with idempotent operations only.
+Existing state files migrate automatically (schema 2, backup at
+`state.json.v1.bak`, origins/expiries/cooldowns/history preserved).
+
+### Executor script contract
+
+```text
+<command> ban|release <ip|mac> <target> [ttl_seconds]
+<command> check
+```
+
+Exit codes: `0` success, `3` not applicable, `4` unknown, other =
+failure. The last stdout line is machine-readable JSON; `check`
+returns `{"status":"ok","targets":[{"type","value","expires_at"}]}`.
+Operations are idempotent; unknown is never treated as empty or as
+success. Shipped executors:
+
+- `fw.d/activeban-pihole` — wraps the Pi-hole pair (pair-internal
+  rollback unchanged). MAC targets only; IP targets (router
+  DNS-only) are not implemented yet and return not-applicable.
+  `check` returns unknown (cannot enumerate).
+- `fw.d/activeban-ip` — nft-wan forward drop on the gateway via an
+  SSH forced command, with CIDR/protected-IP guards and nft element
+  timeouts (daemon TTL + grace). **Not yet verified on real
+  hardware**; bench it (offload, fw4 priority, NAT matching) and
+  use `ACTIVEBAN_DRY_RUN=1` first. See the script header.
+- `flint-kick` (hostapd deny + deauth) is not implemented yet;
+  register it `enabled: false` until the bench work is done.
+
+### Provisional IP bans and the collector
+
+A report/ban with an IP but no MAC is enforced provisionally on
+`nft-wan` only, provided the read-only collector snapshot is fresh,
+the IP is inside `allowed_cidrs`, and it is not in the WAN
+protection set (do-not-block devices' known IPs, non-permitted
+devices' known IPs including STALE, and `static_protected_ips`).
+When the collector later identifies the MAC, the provisional
+command merges into the MAC command under the normal authority and
+cooldown rules, keeping its absolute expiry. `collector/
+activeban-collect.sh` fetches the gateway neighbor table and DHCP
+leases through per-feed forced-command SSH keys (separate from
+enforcement keys); file mtime is the freshness contract. IP-target
+release only acts on recorded targets, never on current attribution
+alone.
+
+### IPC notes
+
+`report`/`ban` accept `executors: [...]` (or `executor: "..."`);
+omitted means every permitted executor. `release` omitted means all
+executors of that MAC, judged individually (an LLM release skips
+human commands). Responses distinguish `accepted`, `applied`, and
+`partial`; `ok: true` means the command was accepted and persisted,
+not that every executor has applied it yet. Emergency release:
+delete the command first (human `release`), or stop the daemon and
+remove the executor's rules through the independent management
+path, then clear the command before restarting — otherwise the
+reconciler will re-apply it, by design.

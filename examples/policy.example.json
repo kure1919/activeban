@@ -22,5 +22,30 @@
   "manual": "manual"
  },
  "min_ttl_seconds": 60,
- "max_ttl_seconds": 604800
+ "max_ttl_seconds": 604800,
+ "executors": {
+  "pihole": {
+   "enabled": true,
+   "command": "/usr/local/sbin/activeban-pihole"
+  },
+  "nft-wan": {
+   "enabled": false,
+   "command": "/usr/local/sbin/activeban-ip"
+  },
+  "flint-kick": {
+   "enabled": false,
+   "command": "/usr/local/sbin/activeban-flint"
+  }
+ },
+ "collector": {
+  "neigh_path": "/var/lib/activeban/router_neigh.txt",
+  "lease_path": "/var/lib/activeban/dhcp.leases",
+  "freshness_seconds": 900,
+  "allowed_cidrs": [
+   "192.168.20.0/24"
+  ],
+  "static_protected_ips": [
+   "192.168.20.1"
+  ]
+ }
 }
