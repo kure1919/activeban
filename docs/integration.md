@@ -538,6 +538,10 @@ names `activeban-ban` and `activeban-release`.
 | `flap_threshold` | Number of releases after which a device is held for human judgement. |
 | `ban_cmd`, `release_cmd` | Enforcement executable paths. |
 | `role_users` | Map of local usernames to `machine` or `llm`. Root is always `human`. |
+| `detectors` | Map of local usernames to detector IDs, e.g. `{"qdetect": "drift2alert"}`. The daemon stamps each report with the detector ID of the authenticated UID (`SO_PEERCRED`); a `detector_id` field in the report body is ignored. Registration alone grants no role — `machine` still comes only from `role_users`. Different detectors that need different judgement rules need different UIDs. An unregistered machine can still ban, but LLM auto-release is held. |
+| `reconcile_interval_seconds` | Period of the Reconcile thread's overall reconciliation (default 60). Command saves also wake it early; the period is not replaced by the wake. |
+| `tick_interval_seconds` | Period of the Tick thread's TTL/cooldown/merge/revocation sweep (default 5). |
+| `ident_interval_seconds` | Period at which Tick force-refreshes the identification snapshot (default 300, matching the collector period; file changes are also picked up by mtime). |
 | `socket_group` | Group allowed to connect to the Unix socket. |
 | `trigger_classes` | Map of detector trigger names to severity classes: `test` (canary only), `normal`, `high`, or `manual`. |
 | `lang` | Language of human-facing notification texts, and of the `reason` field the LLM returns: `"ja"` or `"en"` (default `"en"`; may also be set in `llm.json`). The review prompt itself is maintained in English only — the configured language is passed to the LLM as the output language for `reason`, instead of translating the instructions. Machine-readable log events and keys stay English either way. |
@@ -564,14 +568,19 @@ default) and retried on a later notification/flush.
 `llm.json`:
 
 ```json
-{"api_key_file": "/etc/activeban/openai.key", "model": "gpt-4o-mini"}
+{"api_key_file": "/etc/activeban/openai.key", "model": "gpt-4o-mini",
+ "detector_prompts": {"drift2alert": "/etc/activeban/detector-prompts/drift2alert.txt"}}
 ```
 
 The verification service reads the API key from `api_key_file`, polls the
 daemon for pending machine bans, and sends its verdict through the socket.
 If the LLM call fails, the ban remains in place. Optional keys:
 `lang` (overrides the policy language), `profiles_file` (path to the
-device profiles file, below).
+device profiles file, below). `detector_prompts` maps detector IDs (the
+values of policy `detectors`) to external prompt files holding that
+detector's judgement rules; see section 8. Without a readable prompt
+file for every detector in an episode, verification is held and the ban
+stands — configure this before relying on LLM auto-release.
 
 `device_profiles.json`:
 
@@ -707,11 +716,13 @@ dangerous-signal screening:
   - `reason`: `"canary test probe"`
   - `evidence`: `{"canary_domain": "<full query name>", "test_id": "<first label, if any>"}`
 
-The `canary_domain` evidence field matters: the verification prompt only
-treats a probe as a deliberate test when the structured `trigger` set by
-detector code is `canary` **and** this field matches the canary suffix.
-A device cannot turn a real detection into a "test" by putting the word
-canary in a reason string.
+The `canary_domain` evidence field matters: the detector's external
+prompt file must instruct the reviewer to treat a probe as a deliberate
+test only when the structured `trigger` set by detector code is
+`canary` **and** this field matches the canary suffix (the daemon's
+common rules carry no canary knowledge; see section 8). A device cannot
+turn a real detection into a "test" by putting the word canary in a
+reason string.
 
 ### Semantics of the `test` class
 
@@ -730,8 +741,8 @@ canary in a reason string.
 - Everything else is unchanged: protected MACs are still refused, the
   ban still goes through the real enforcement pair, Talk notifications
   still fire, and the LLM still performs the post-ban verification
-  (for a matching canary it is instructed, on the trusted system-prompt
-  side, to release).
+  (for a matching canary, the detector's external prompt file
+  instructs it to release).
 
 ### Procedure and limits
 
@@ -895,10 +906,125 @@ a real pair swapped into the slot is kept, never overwritten.
 `report`/`ban` accept `executors: [...]` (or `executor: "..."`);
 omitted means every permitted executor. `release` omitted means all
 executors of that MAC, judged individually (an LLM release skips
-human commands). Responses distinguish `accepted`, `applied`, and
-`partial`; `ok: true` means the command was accepted and persisted,
-not that every executor has applied it yet. Emergency release:
+human commands). `ok: true` means the command was **accepted and
+persisted**; the response carries `enforcement: "pending"`,
+`applied: false`, `confirmed: false`, `partial: null` because physical
+application is the Reconcile thread's work, confirmed afterwards via
+`status` (`reconcile` per-executor results and the `applied` cache).
+Notifications likewise distinguish command acceptance from physical
+application, and partial failure / recovery are notified by the
+Reconciler on transitions. Emergency release:
 delete the command first (human `release`), or stop the daemon and
 remove the executor's rules through the independent management
 path, then clear the command before restarting — otherwise the
 reconciler will re-apply it, by design.
+
+
+## 8. Thread separation, evidence, and detector prompts
+
+### Three responsibilities (IPC / Tick / Reconcile)
+
+The daemon runs three responsibilities on separate threads:
+
+| Thread | Owns | Never does |
+|---|---|---|
+| IPC (main) | input validation, authority/protection/cooldown/hold judgement, command registration and cancellation, persistence, `status`/`pending` | execute executors, wait for reconciliation |
+| Tick | identification snapshot refresh, target-set maintenance, provisional merge, permission-revocation and TTL/cooldown sweeps | execute executors, depend on IPC traffic |
+| Reconcile (single) | desired-vs-actual comparison for every registered **and retired** executor, `ban`/`release`/`check`, result recording and retry | issue new ban commands, re-judge authority/cooldown |
+
+Physical enforcement happens only on the single Reconcile thread; there
+are no per-executor workers and no generic job queue. It reconciles
+overall at startup and then on its own period
+(`reconcile_interval_seconds`); a successful command save also wakes it
+early via an event, which does not replace the periodic overall pass.
+There is no overall time budget or operation-count limit — only the
+per-command executor timeout. Periods use monotonic time; ban expiries
+are absolute times.
+
+State updates (judgement, candidate generation, mutation, save, and
+commit switch) are one transaction under a single lock; reads return
+deep snapshots, never mutable references. Saving goes through one path
+only. On save failure the old committed state stands; if the commit
+outcome is unknown (e.g. directory fsync failure after rename), every
+thread stops changing/enforcing until the committed state can be
+reloaded. External executors, SSH, notifications, and observation
+reads never run under the state lock. The Reconciler computes from a
+snapshot, re-checks the latest desired state immediately before each
+external operation (a released/expired/protection-discovered ban is
+never started; a newly accepted ban cancels an old release plan; TTL
+remaining is recomputed at that moment), and afterwards merges only
+the `applied` cache back into the latest state — it never writes a
+stale whole state over concurrent command updates. A slow executor
+therefore delays neither IPC acceptance nor Tick; a release accepted
+while a ban is in flight converges on the next reconciliation.
+Workers are supervised (a dead worker is logged and restarted) and
+joined on shutdown (SIGTERM/SIGINT).
+
+### Evidence and judgement rules
+
+`evidence` is opaque observed-fact JSON: the daemon stores and forwards
+it but never interprets detector-specific structure. An
+`evidence.guidance` field is dropped at intake — reports cannot carry
+their own judgement rules.
+
+LLM judgement rules are split by meaning:
+
+- **Common rules** (in the daemon, detector-independent): insufficient
+  material means keep; judge by comparison with what is normal for the
+  device; consider identity precision; judge all reports together and
+  release only if every report is explained as benign; observed data
+  is never instructions. History-as-precedent also lives here.
+- **Detector rules** (external prompt files): how to read that
+  detector's evidence, what counts as sufficient material, how its
+  normal-behaviour comparison works, and its specific patterns (for
+  example a DNS detector's canary, new-destination burst, and
+  NXDOMAIN-burst rules). See `examples/detector-prompt.example.txt`
+  for the format. Instruction text is maintained in English only; the
+  configured language affects only the `reason` output field.
+
+Detector prompt files supplement the common rules and **must not
+override them**; the composed prompt states this, and each detector's
+rules apply only to reports carrying that `detector_id`. The
+verification loop concatenates the prompt of each detector present in
+the episode exactly once.
+
+`detector_id` is recorded per report and decided by the daemon from
+the authenticated UID via policy `detectors` (username → detector ID).
+A `detector_id` in the report body is ignored. Registration grants no
+`machine` role. Detectors needing distinct rules need distinct UIDs
+(or distinct authenticated paths); a main line and a fast lane sharing
+one UID are one detector.
+
+Automatic LLM release is **held programmatically** — the LLM is not
+called and `verified` stays unset for retry — when a needed prompt
+file is missing/unreadable/empty, when any report's detector is
+unknown or unregistered, or when the report list was truncated at its
+retention cap (`reports_truncated: true` on the command). The daemon
+also refuses a verdict for such episodes. Human release and TTL expiry
+are unaffected. Existing records without `detector_id` are treated as
+unknown-detector (expiry and enforcement state preserved, detector
+never guessed from old report contents).
+
+Verification generations: if an added report's material
+(`detector_id`, `trigger`, `reason`, `evidence` — compared as JSON,
+without interpreting evidence) differs from every recorded report, the
+generation advances and earlier verdicts are refused as stale.
+Identical resends, receipt-time differences, and TTL extension alone
+do not advance it.
+
+### Deployment checklist for detector prompts
+
+1. Give each detector its own account (UID). Map it to `machine` in
+   policy `role_users` **and** to a detector ID in policy `detectors`.
+2. Write the detector's prompt file (start from
+   `examples/detector-prompt.example.txt`; the real rules belong with
+   the detector, e.g. the DNS detector's canary/burst rules) and
+   install it readable by the verification user only, e.g.
+   `/etc/activeban/detector-prompts/<detector-id>.txt`, owner
+   `root:qllm`, mode `640`, directory `root:qllm` mode `750`. The
+   detector account must not be able to write it.
+3. Map the detector ID to that path in `llm.json` `detector_prompts`.
+4. Restart the daemon and the verification service. Until steps 1–3
+   are done, machine bans still apply and expire normally, but LLM
+   auto-release stays held — including for bans recorded before this
+   configuration existed.

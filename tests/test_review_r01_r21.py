@@ -8,7 +8,7 @@ applied (R06), small TTL change reflected (R09), commit-unknown halt
 provisional path (R13), IP-release attribution conflict (R14),
 verdict gen/executors required (R15), allowed-CIDR on reverse lookup
 (R17), human takeover keeps observed-missing targets (R18), and
-reconcile budget (R19).
+reconcile budget removed (R19/R29).
 """
 import json
 import os
@@ -65,6 +65,34 @@ def check(name, cond):
         print("FAIL:", name)
 
 
+
+def drive(d):
+    """R29 harness: IPC/Tick only accept and persist; physical
+    enforcement belongs to the Reconcile thread. These legacy
+    assertions expect enforcement to have converged, so drive one
+    reconcile pass after each handle/tick, simulating the reconcile
+    thread waking promptly on the save notification. Real-thread
+    behaviour (slow executor, concurrent IPC) is covered separately
+    in test_r29_r30.py. Machine reports carry the registered test
+    detector id, as SO_PEERCRED would supply in production."""
+    orig_handle, orig_tick = d.handle, d.tick
+
+    def handle(role, msg, detector_id=None):
+        if role == "machine" and detector_id is None:
+            detector_id = "test-detector"
+        res = orig_handle(role, msg, detector_id=detector_id)
+        d.reconcile_once()
+        return res
+
+    def tick(**kw):
+        orig_tick(**kw)
+        d.reconcile_once()
+
+    d.handle, d.tick = handle, tick
+    d.reconcile_once()  # startup overall reconciliation
+    return d
+
+
 def make_daemon(tmp, neigh=None, lease=None, extra_collector=None,
                 executors=None, extra_policy=None):
     activeban.STATE_PATH = os.path.join(tmp, "state.json")
@@ -106,6 +134,7 @@ def make_daemon(tmp, neigh=None, lease=None, extra_collector=None,
         "lang": "en", "cooldown_hours": 24, "flap_threshold": 2,
         "default_ttl_seconds": 21600, "min_ttl_seconds": 60,
         "max_ttl_seconds": 604800, "do_not_block": [PROTECTED],
+        "detectors": {"qdetect": "test-detector"},
         "trigger_classes": {"canary": "test", "behavior": "normal",
                             "intel": "high", "manual": "manual"},
         "executors": executors, "collector": collector,
@@ -118,7 +147,7 @@ def make_daemon(tmp, neigh=None, lease=None, extra_collector=None,
     if lease is not None:
         with open(collector["lease_path"], "w") as f:
             f.write(lease)
-    return activeban.Daemon(policy), scripts
+    return drive(activeban.Daemon(policy)), scripts
 
 
 def fake_targets(tmp, eid):
@@ -231,10 +260,12 @@ with tempfile.TemporaryDirectory() as tmp:
     res = d.handle("machine", {"cmd": "report", "mac": MAC,
                                "trigger": "behavior", "ttl": 3600,
                                "executors": ["pihole"]})
-    check("R06 unknown check: not confirmed/applied",
+    check("R06 acceptance is pending, not confirmed/applied (R29)",
           res["ok"] and not res["confirmed"] and not res["applied"]
-          and res["reconcile"]["pihole"]["status"]
-          == "operated_unconfirmed")
+          and res["enforcement"] == "pending")
+    check("R06 unknown check: operated_unconfirmed, not applied",
+          d.handle("human", {"cmd": "status"})["reconcile"]
+          ["pihole"]["status"] == "operated_unconfirmed")
 
 # --- R09: small TTL shortening reflected physically ---
 with tempfile.TemporaryDirectory() as tmp:
@@ -263,10 +294,12 @@ with tempfile.TemporaryDirectory() as tmp:
     finally:
         activeban.State.save_data = orig
     check("R11 commit-unknown: command not accepted", not res["ok"])
-    check("R11 halted flag set", d._halted)
+    # R29: the reconcile pass driven after acceptance reloads the
+    # committed state and clears the halt (shared stop/reload contract).
+    check("R11 halt cleared by reconcile reload", not d._halted)
     check("R11 no physical ban while halted",
           fake_targets(tmp, "pihole") == {})
-    recon = d.reconcile(["pihole"])  # reloads committed state, resumes
+    recon = d.reconcile_once()  # reloads committed state, resumes
     check("R11 reload clears halt", not d._halted)
     check("R11 uncommitted ban not enforced after reload",
           MAC not in d.state.data["bans"]
@@ -372,14 +405,17 @@ with tempfile.TemporaryDirectory() as tmp:
     check("R18 human takeover keeps missing-observation target",
           {"type": "ip", "value": "192.168.20.50"} in targets)
 
-# --- R19: reconcile budget not exceeded by check ---
+# --- R19 superseded by R29: no budget / cursor / op limit ---
 with tempfile.TemporaryDirectory() as tmp:
-    d, _ = make_daemon(tmp, neigh=NEIGH,
-                       extra_policy={"reconcile_budget_seconds": 0})
-    d.reconcile_budget = 0.0
-    res = d.reconcile(["pihole", "nft-wan"])
-    check("R19 zero budget: check not started, deferred",
-          all(v["check"] == "budget_exceeded" for v in res.values()))
+    d, _ = make_daemon(tmp, neigh=NEIGH)
+    check("R29 reconcile budget/cursor/op-limit removed",
+          not hasattr(d, "reconcile_budget")
+          and not hasattr(d, "reconcile_max_ops")
+          and not hasattr(d, "_recon_cursor")
+          and not hasattr(d, "_last_reconcile"))
+    res = d.reconcile_once()
+    check("R29 full reconciliation covers all executors",
+          set(res) == {"pihole", "nft-wan"})
 
 print("%d/%d passed" % (passed, passed + failed))
 sys.exit(1 if failed else 0)

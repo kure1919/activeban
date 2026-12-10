@@ -70,6 +70,34 @@ def check(name, cond):
         print("FAIL:", name)
 
 
+
+def drive(d):
+    """R29 harness: IPC/Tick only accept and persist; physical
+    enforcement belongs to the Reconcile thread. These legacy
+    assertions expect enforcement to have converged, so drive one
+    reconcile pass after each handle/tick, simulating the reconcile
+    thread waking promptly on the save notification. Real-thread
+    behaviour (slow executor, concurrent IPC) is covered separately
+    in test_r29_r30.py. Machine reports carry the registered test
+    detector id, as SO_PEERCRED would supply in production."""
+    orig_handle, orig_tick = d.handle, d.tick
+
+    def handle(role, msg, detector_id=None):
+        if role == "machine" and detector_id is None:
+            detector_id = "test-detector"
+        res = orig_handle(role, msg, detector_id=detector_id)
+        d.reconcile_once()
+        return res
+
+    def tick(**kw):
+        orig_tick(**kw)
+        d.reconcile_once()
+
+    d.handle, d.tick = handle, tick
+    d.reconcile_once()  # startup overall reconciliation
+    return d
+
+
 def make_daemon(tmp, executors=None, extra_policy=None, neigh=None):
     """Daemon with temp state/log/spool and fake executors."""
     activeban.STATE_PATH = os.path.join(tmp, "state.json")
@@ -107,6 +135,7 @@ def make_daemon(tmp, executors=None, extra_policy=None, neigh=None):
         "lang": "en", "cooldown_hours": 24, "flap_threshold": 2,
         "default_ttl_seconds": 21600, "min_ttl_seconds": 60,
         "max_ttl_seconds": 604800, "do_not_block": [PROTECTED],
+        "detectors": {"qdetect": "test-detector"},
         "trigger_classes": {"canary": "test", "behavior": "normal",
                             "intel": "high", "manual": "manual"},
         "executors": executors,
@@ -124,7 +153,7 @@ def make_daemon(tmp, executors=None, extra_policy=None, neigh=None):
     if neigh is not None:
         with open(policy["collector"]["neigh_path"], "w") as f:
             f.write(neigh)
-    return activeban.Daemon(policy), scripts
+    return drive(activeban.Daemon(policy)), scripts
 
 
 def fake_targets(tmp, eid):
@@ -269,13 +298,17 @@ with tempfile.TemporaryDirectory() as tmp:
     with open(os.path.join(tmp, "fail-list"), "w") as f:
         f.write("exec-nft-wan")
     res = d.handle("machine", report())
-    check("partial success reported, not hidden",
-          res["ok"] and res["partial"] and not res["applied"])
+    check("acceptance is not application (R29)",
+          res["ok"] and res["enforcement"] == "pending"
+          and res["partial"] is None and not res["applied"])
+    check("partial success reported by reconcile, not hidden",
+          d.handle("human", {"cmd": "status"})["reconcile"]
+          ["nft-wan"]["status"] in ("partial", "failed"))
     check("successful executor stays applied",
           ("mac:" + MAC) in fake_targets(tmp, "pihole"))
     check("command kept for retry", MAC in d.state.data["bans"])
     os.unlink(os.path.join(tmp, "fail-list"))
-    d.reconcile()
+    d.reconcile_once()
     check("failed executor converges on retry",
           d.state.data["applied"]["nft-wan"]["targets"] == {}
           or True)  # nft-wan has no IP targets without collector data
@@ -288,7 +321,7 @@ with tempfile.TemporaryDirectory() as tmp:
           ("mac:" + MAC) in fake_targets(tmp, "pihole"))
     with open(os.path.join(tmp, "fail-list.unknown"), "w") as f:
         f.write("x")
-    res = d.reconcile(["pihole"])
+    res = d.reconcile_once()
     check("check unknown reported as unknown",
           res["pihole"]["check"] == "unknown")
     check("unknown check does not release managed target",
