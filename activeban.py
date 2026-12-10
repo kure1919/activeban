@@ -1550,8 +1550,8 @@ class Daemon:
             # RELEASE 状態ではなく解除世代の最小情報。
             data.setdefault("human_seq", {})[mac] = \
                 self._next_seq(data)
-        # R42: history も検証材料。重複 REPORT・TTL 延長のみで
-        # 判断材料が変わらない時は history へも追加しない
+        # R42/R46: history は参考情報で世代管理対象外。重複 REPORT・
+        # TTL 延長のみの時は history へも追加しない
         # （受信自体はログに残る）。
         if created or material_changed:
             self._hist(data, mac, "ban" if created else "report",
@@ -2471,7 +2471,7 @@ class Daemon:
                     "seq": rec.get("seq", 0),
                     "targets": self._targets_for(
                         "nft-wan", mac, rec["ip"], snap)}
-            # R42: 重複だけの合流では history（検証材料）も
+            # R42: 重複だけの合流では history（参考情報）も
             # 変えない。合流自体はログに残る。
             if merge_material_changed:
                 self._hist(data, mac, "provisional_merged",
@@ -3352,6 +3352,9 @@ def _verification_material(rec):
     同一 MAC/req/gen でも REPORT が異なれば検証材料は別物であり、
     一方の判定を他方へ適用してはならない。evidence の意味は解釈
     せず、JSON としての比較だけを行う（受信時刻は含めない）。
+    history は MAC 共通の参考情報であり世代管理の対象外（R46）:
+    他 executor への REPORT 追加で history が変わっても、現在の
+    REPORT が変わらない限り gen は更新しない。
     """
     reports = []
     for report in rec.get("reports") or []:
@@ -3367,7 +3370,7 @@ def _verification_material(rec):
         [reports, rec.get("reports_truncated"),
          rec.get("verification_hold"), rec.get("trigger"),
          rec.get("reason"), rec.get("evidence"), rec.get("ip"),
-         rec.get("device"), rec.get("history")],
+         rec.get("device")],
         sort_keys=True, ensure_ascii=False, default=str)
 
 
