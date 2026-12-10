@@ -74,17 +74,23 @@ derived from the **Unix UID of the client connecting to the daemon's socket**
 | role | who | can |
 |---|---|---|
 | `machine` | detector account (`qdetect`) | submit events (`report`) only |
-| `llm` | verification service account (`qllm`) | release **machine** bans, submit verdicts |
+| `llm` | verification service account (`qllm`) | submit verdicts only (`pending` + `verdict`); direct `release` is refused |
 | `human` | root | everything |
 
 Rules:
 
-- **Hierarchy**: human > llm > machine. The LLM can never release a human's
-  ban. A release by a higher authority puts the device in **cooldown**
+- **Hierarchy**: human > llm > machine. The LLM is verdict-only: it can
+  release a machine ban only through a `verdict` carrying the episode
+  `req`/`gen`, never by direct `release`, and never a human or
+  provisional ban. A release by a higher authority puts the device in **cooldown**
   (default 24 h): the same trigger class cannot re-ban it, and the refusal
   is logged. Only a *heavier* trigger class or a human can break a cooldown.
 - **Flap damping**: if releases repeat for one device (default 2), automatic
   response for that device stops and the case is escalated to the human.
+  The cooldown suppression deadline and the flap release count are
+  separate: expiry of the deadline permits re-ban but does not reset
+  the count, and a hold is cleared only by human `unhold` (which also
+  resets the count). Test-class releases and TTL expiry do not count.
   There is deliberately **no global ban cap** — if a vendor cloud is
   compromised, most of your IoT may need banning at once.
 - **Do-not-block list**: MACs in `policy.json` (routers, servers, phones, …)

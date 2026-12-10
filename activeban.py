@@ -4,7 +4,8 @@
 役割分担（手順書 §2.5 の権限モデル）:
   - 検知 (machine): 検知側からのイベント投入 (report) で即時バン
   - 検証 (llm):     qllm ユーザーの verify-loop が OpenAI API で事後検証し、
-                    誤報なら verdict=release、継続なら verdict=keep
+                    誤報なら verdict=release、継続なら verdict=keep。
+                    LLM は verdict 専用で、直接 release はできない（R34）
   - 人間 (human):   root の CLI。いつでも ban / release / unhold できる
   - 権限は Unix ソケットの接続元 UID (SO_PEERCRED) で判定する。引数では受けない
   - 上位権限の解除は下位から覆せない: LLM は human のバンを解除できない。
@@ -613,6 +614,12 @@ class Collector:
         observations = []
         sources = {}
         fetched = []
+        # R35: 保護集合の完全性（required_ok）と個別情報源の鮮度は
+        # 分離して評価する。キャッシュの有効期限は、完全かどうかと
+        # 無関係に、各有効情報源の mtime 鮮度期限と lease 期限の
+        # 最も早いもの。期限を過ぎたらファイル不変でも読み直し、
+        # 古い観測を新規同定に使わない。
+        deadlines = []
         required_ok = self.configured
         if self.cfg.get("neigh_path"):
             text, mtime = self._read(self.cfg["neigh_path"])
@@ -651,11 +658,16 @@ class Collector:
                                 "content_reason": reason}
             if valid:
                 fetched.append(mtime)
+                # _source_valid は now-mtime <= freshness まで有効。
+                deadlines.append(mtime + self.freshness + 1)
                 observations += resolver.router_neigh_observations(
                     text, mtime, now(), self.interfaces,
                     freshness_seconds=self.freshness)
             else:
                 required_ok = False
+                if text is not None and mtime > now() + 300:
+                    # 未来 mtime は時刻が追いつけば有効になり得る。
+                    deadlines.append(mtime - 300)
         if self.cfg.get("lease_path"):
             text, mtime = self._read(self.cfg["lease_path"])
             valid = self._source_valid(text, mtime)
@@ -671,12 +683,20 @@ class Collector:
                                 "bad_lines": bad_lines}
             if valid:
                 fetched.append(mtime)
-                observations += [
-                    o for o in obs
-                    if o.lease_expires_at is None
-                    or o.lease_expires_at > now()]
+                deadlines.append(mtime + self.freshness + 1)
+                kept = [o for o in obs
+                        if o.lease_expires_at is None
+                        or o.lease_expires_at > now()]
+                # lease 期限もキャッシュ期限にする: mtime が新鮮でも
+                # 期限を過ぎたリースは新規同定に使わない（R35）。
+                # 情報源自体の完全性は mtime 鮮度で別に判定する。
+                deadlines += [o.lease_expires_at for o in kept
+                              if o.lease_expires_at is not None]
+                observations += kept
             else:
                 required_ok = False
+                if text is not None and mtime > now() + 300:
+                    deadlines.append(mtime - 300)
         res = resolver.Resolver(observations=observations,
                                 static_map=self.static_map)
         fresh, stale = {}, {}
@@ -703,6 +723,9 @@ class Collector:
         return {"fresh": fresh, "stale": stale, "mac_ips": mac_ips,
                 "mac_ips_all": mac_ips_all,
                 "fetched_at": min(fetched) if fetched else 0,
+                # この時刻以降はキャッシュを使わず読み直す（R35）。
+                # 完全性（protection_ready）とは独立。
+                "valid_until": min(deadlines) if deadlines else None,
                 "configured": self.configured,
                 "sources": sources,
                 # fresh_enough は互換名。意味は保護集合の完全性（R03）。
@@ -941,11 +964,13 @@ class Daemon:
                 or time.monotonic() - self._ident_at \
                 >= self.ident_interval \
                 or self._ident_files_key() != self._ident_key
-            if not stale and snap.get("protection_ready"):
-                # ファイル不変でも鮮度期限を過ぎたら無効化する。
-                fetched = snap.get("fetched_at") or 0
-                if fetched and now() - fetched \
-                        > self.collector.freshness:
+            if not stale:
+                # R35: ファイル不変でも、個別情報源の鮮度期限・
+                # lease 期限を過ぎたら無効化する。保護集合が不完全
+                # （protection_ready=False）でも、有効だった情報源の
+                # 観測を期限後に新規同定へ使い続けない。
+                valid_until = snap.get("valid_until")
+                if valid_until is not None and now() >= valid_until:
                     stale = True
             if stale:
                 self._ident_key = self._ident_files_key()
@@ -1072,6 +1097,13 @@ class Daemon:
         wake=False とし、照合の自己起床ループを作らない）。
         """
         with self.state.lock:
+            if self._halted:
+                # R33: コミット結果不明の間は、古いメモリから作った
+                # 候補でディスクの確定状態を上書きしない。再読込で
+                # 確定状態を確認（_ensure_state_confirmed）してから
+                # 候補を作り直すこと。
+                self.log.write("state_commit_refused_halted")
+                return False
             try:
                 State.save_data(candidate)
             except CommitUnknownError as e:
@@ -1111,6 +1143,9 @@ class Daemon:
         self.state.data = data
         self._halted = False
         self.log.write("state_reloaded_after_commit_unknown")
+        # 確定状態がメモリと食い違っていた可能性がある。物理状態の
+        # 収束を周期待ちにしない。
+        self._recon_wake.set()
         return True
 
     def _ensure_state_confirmed(self):
@@ -1131,7 +1166,12 @@ class Daemon:
 
     def _candidate(self):
         """更新候補。判定・変更・保存・確定切替まで state.lock で
-        保護する前提で、ロック保持中に呼ぶこと。"""
+        保護する前提で、ロック保持中に呼ぶこと。
+
+        R33: 候補生成・変更の前に、同一ロック下で確定状態を確認
+        する。結果不明なら再読込し、確認できなければ候補は作れても
+        _commit が保存を拒否する（古いメモリで上書きしない）。"""
+        self._ensure_state_confirmed()
         return copy.deepcopy(self.state.data)
 
     @staticmethod
@@ -1176,7 +1216,13 @@ class Daemon:
     def _apply_cooldown(self, data, mac, rec, released_by):
         """解除受理に伴う cooldown を candidate へ適用する。
         戻り値は hold 通知が要れば (count, device_name)。保存はしない
-        （命令削除と同じ永続化単位で呼び出し側が保存する）。"""
+        （命令削除と同じ永続化単位で呼び出し側が保存する）。
+
+        R40: until（再 BAN 抑制期限）と count（flap 解除累積）は
+        分離する。until を過ぎても count は保持され、累積のリセット
+        は人間の unhold のみ。閾値は flap_threshold（既定2）。
+        test クラスと TTL 満了では加算しない。hold は期限で解除
+        されず unhold で解除・累積リセットされる。"""
         if rec.get("trigger_class") == "test":
             self.log.write("cooldown_skipped_test", mac=mac,
                            released_by=released_by)
@@ -1605,13 +1651,40 @@ class Daemon:
 
     def _persist_applied(self, executor_id, entry):
         """applied キャッシュだけを最新状態へマージして保存する。
-        古い状態全体を書き戻さない（並行する命令更新を消さない）。"""
+        古い状態全体を書き戻さない（並行する命令更新を消さない）。
+        R33: 進行中 I/O の完了結果は applied キャッシュにだけ反映し、
+        命令へ逆流させない。結果不明なら再読込で確定した命令の上に
+        マージし、確認できなければ保存しない。"""
         with self.state.lock:
+            if not self._ensure_state_confirmed():
+                return False
             candidate = self._candidate()
             if candidate["applied"].get(executor_id) == entry:
                 return True
             candidate["applied"][executor_id] = copy.deepcopy(entry)
             return self._commit(candidate, wake=False)
+
+    @staticmethod
+    def _command_fingerprint(data, executor_id):
+        """執行に関わる命令内容の指紋（R36）。照合中に BAN/RELEASE/
+        TTL 更新・対象変更があれば計画は陳腐化している。verified や
+        reports のような物理執行に無関係な変更は含めない。"""
+        items = []
+        for mac, cmds in data["bans"].items():
+            rec = cmds.get(executor_id)
+            if rec:
+                items.append((
+                    mac, rec.get("origin"), rec.get("expires_at"),
+                    tuple(sorted((t["type"], t["value"])
+                                 for t in rec.get("targets", [])))))
+        for pid, rec in data["provisional"].items():
+            if rec.get("executor") == executor_id:
+                items.append((
+                    "provisional:" + pid, rec.get("origin"),
+                    rec.get("expires_at"),
+                    tuple(sorted((t["type"], t["value"])
+                                 for t in rec.get("targets", [])))))
+        return tuple(sorted(items, key=repr))
 
     def reconcile_once(self):
         """全登録 executor と退役 executor（applied に残るもの）を
@@ -1620,7 +1693,12 @@ class Daemon:
         check 失敗を空集合にしない。部分成功を維持し、失敗した
         方式・対象だけ次回再試行する。全体の時間予算・操作数制限・
         個別照合引数は持たず、外部コマンド単体の timeout のみ使う。
-        状態ロックは外部 executor 実行中は保持しない。"""
+        状態ロックは外部 executor 実行中は保持しない。
+        R36: 照合中に命令が変わって計画が陳腐化したら、その
+        executor は confirmed=False（pending）とし次回照合で収束
+        させる。外部 I/O 中のロックや IPC 同期化はしない。
+        R33: 外部操作直前に確定状態を確認し、結果不明なら新規
+        操作を開始しない。"""
         if not self._ensure_state_confirmed():
             # 永続化結果不明: 再読込できるまで執行しない（R11）。
             data = self._state_snapshot()
@@ -1638,7 +1716,24 @@ class Daemon:
         executor_ids = list(self.registry) + [
             eid for eid in data["applied"] if eid not in self.registry]
         results = {}
-        for eid in executor_ids:
+        for index, eid in enumerate(executor_ids):
+            if self._halted:
+                # R33: 前の executor の照合中に結果不明になった。
+                # 再読込できても計画の前提が変わっているため、この
+                # 回は残りを pending/unknown として次回へ回す。
+                confirmed_state = self._ensure_state_confirmed()
+                for rest in executor_ids[index:]:
+                    results[rest] = {
+                        "status": "pending" if confirmed_state
+                        else "unknown",
+                        "ops": 0, "done": 0, "failed": 0,
+                        "skipped": 0,
+                        "check": "halted" if not confirmed_state
+                        else "stale_plan",
+                        "confirmed": False}
+                if confirmed_state:
+                    self._recon_wake.set()
+                break
             cfg = self.registry.get(eid)
             applied_entry = copy.deepcopy(
                 data["applied"].get(eid) or
@@ -1647,6 +1742,9 @@ class Daemon:
                 applied_entry["command"] = cfg["command"]
             cache = applied_entry.setdefault("targets", {})
             desired = self._desired_targets(data, eid, snap)
+            plan_fingerprint = self._command_fingerprint(data, eid)
+            plan_desired = {k: v["expires_at"]
+                            for k, v in desired.items()}
             # actual の確認。check 不可なら applied キャッシュを
             # 既知の管理対象として使い、未知の対象は消さない（D04）。
             check = self.runner.check(
@@ -1734,9 +1832,18 @@ class Daemon:
             else:
                 status = "applied"
             done = failed = skipped = 0
+            halted_midway = False
             for op, key, want in ops:
                 if self._stop.is_set():
                     status = "partial"
+                    break
+                # R33: 外部操作直前にも確定状態を確認する。結果
+                # 不明（再読込で確認できた場合も計画の前提が変わる）
+                # なら新規操作を開始せず、次回照合へ回す。進行中
+                # だった I/O の完了結果は命令へ逆流させない。
+                was_halted = self._halted
+                if was_halted or not self._ensure_state_confirmed():
+                    halted_midway = True
                     break
                 ttype, value = key
                 k = "%s:%s" % key
@@ -1793,8 +1900,30 @@ class Daemon:
                         self.log.write("reconcile_release_failed",
                                        executor=eid, target=k,
                                        error=res.get("error"))
+            # R33/R36: 照合中の命令変更・結果不明で計画が陳腐化
+            # したら confirmed=False（pending/unknown）とし、最新
+            # 命令が未適用のまま「適用済み」と言わない。次回照合で
+            # 収束したら confirmed=True になる。
+            was_halted = halted_midway or self._halted
+            state_confirmed = self._ensure_state_confirmed()
+            stale_plan = was_halted
+            if state_confirmed:
+                latest_data = self._state_snapshot()
+                latest_desired = self._desired_targets(
+                    latest_data, eid, self._ident())
+                stale_plan = stale_plan or \
+                    self._command_fingerprint(latest_data, eid) \
+                    != plan_fingerprint or \
+                    {k: v["expires_at"]
+                     for k, v in latest_desired.items()} \
+                    != plan_desired
             if failed:
                 status = "partial" if done else "failed"
+            elif not state_confirmed:
+                status = "unknown"
+            elif stale_plan:
+                # 物理操作の一部は済んでいても最新命令は未確認。
+                status = "pending" if status == "applied" else status
             elif status in ("applied", "operated_unconfirmed") \
                     and ops and done + skipped < len(ops):
                 status = "partial"
@@ -1802,13 +1931,29 @@ class Daemon:
                             "done": done, "failed": failed,
                             "skipped": skipped,
                             "check": check["status"],
-                            "confirmed": status == "applied"}
-            # applied はキャッシュ。最新状態へ applied のみマージ。
-            # 保存失敗（コミット結果不明含む）時は次回 check で収束。
+                            "confirmed": status == "applied"
+                            and not stale_plan and state_confirmed}
+            # applied はキャッシュ。最新（確定）状態へ applied のみ
+            # マージし、命令へ逆流させない。保存失敗（コミット結果
+            # 不明含む）時は未確認として次回 check で収束させる。
             if not self._persist_applied(eid, applied_entry):
                 self.log.write("applied_save_failed", executor=eid)
+                results[eid]["confirmed"] = False
+                if results[eid]["status"] == "applied":
+                    results[eid]["status"] = "pending"
+                status = results[eid]["status"]
                 if self._halted:
+                    for rest in executor_ids[index + 1:]:
+                        results.setdefault(rest, {
+                            "status": "unknown", "ops": 0, "done": 0,
+                            "failed": 0, "skipped": 0,
+                            "check": "halted", "confirmed": False})
+                    self._notify_reconcile_transition(eid, status)
                     break
+            elif stale_plan and state_confirmed:
+                # 陳腐化した分は次回照合で収束させる（周期待ちに
+                # しない。命令保存時の起床と重なっても問題ない）。
+                self._recon_wake.set()
             self._notify_reconcile_transition(eid, status)
         self._last_reconcile_results = copy.deepcopy(results)
         self._flush_notifications()
@@ -2189,7 +2334,15 @@ class Daemon:
         if cmd == "release":
             if role == "machine":
                 return {"ok": False, "error": "machine cannot release"}
-            if role not in ("llm", "human"):
+            if role == "llm":
+                # R34（IPC 契約変更）: LLM は verdict 専用。直接
+                # release では req/gen 照合・切り捨て・未登録検知器・
+                # 人間 BAN・暫定 BAN の制限を迂回できてしまうため
+                # 拒否する。人間解除と TTL 満了は影響を受けない。
+                self.log.write("refuse_llm_direct_release")
+                return {"ok": False, "error": "llm cannot release "
+                        "directly; use verdict with req/gen"}
+            if role != "human":
                 return {"ok": False, "error": "forbidden"}
             return self._cmd_release(role, msg)
         if cmd == "verdict":
@@ -2538,7 +2691,17 @@ class Daemon:
                     return
                 # 同一周期の snapshot を各処理へ渡す。
                 self._refresh_and_merge(snap)
+                if self._halted:
+                    # R33: 途中のコミット結果不明で後続変更を中止する。
+                    # 次回 tick が再読込して確定状態から再開する。
+                    self.log.write(
+                        "tick_aborted_commit_unknown", stage="merge")
+                    return
                 self._sweep_revoked(snap)
+                if self._halted:
+                    self.log.write(
+                        "tick_aborted_commit_unknown", stage="sweep")
+                    return
                 # TTL 満了は命令削除（cooldown は付かない、既存規則）。
                 data = self._candidate()
                 expired = []
@@ -2555,17 +2718,11 @@ class Daemon:
                     if data["provisional"][pid]["expires_at"] <= now():
                         expired_prov.append(
                             data["provisional"].pop(pid))
-                # クールダウンの掃除
-                cooldown_cleaned = False
-                for mac in list(data["cooldowns"]):
-                    cd = data["cooldowns"][mac]
-                    for cls in list(cd):
-                        if cd[cls]["until"] <= now():
-                            del cd[cls]
-                            cooldown_cleaned = True
-                    if not cd:
-                        del data["cooldowns"][mac]
-                if expired or expired_prov or cooldown_cleaned:
+                # R40: cooldown の再 BAN 抑制期限（until）と flap
+                # 解除累積（count）は分離する。until 経過は再 BAN を
+                # 許可するだけで、count は消さない。累積のリセットは
+                # 人間の unhold のみ。hold も期限では解除されない。
+                if expired or expired_prov:
                     if self._commit(data):
                         notified = set()
                         for mac, eid, rec in expired:
@@ -2786,7 +2943,10 @@ def load_detector_prompts(conf, detector_ids):
         try:
             with open(path, encoding="utf-8") as f:
                 text = f.read().strip()
-        except OSError as e:
+        except (OSError, UnicodeError) as e:
+            # R37: 不正 UTF-8（UnicodeDecodeError）も読込不能として
+            # 該当検証を保留する。例外で検証ループを落とさず、他
+            # 検知器の検証は継続する。
             return None, "cannot read detector prompt for %s: %s" \
                 % (detector_id, e)
         if not text:
@@ -2936,6 +3096,31 @@ def summarize_history(history):
             "recent": history[-5:]}
 
 
+def _verification_material(rec):
+    """LLM 検証材料の同一性キー（R32）。
+
+    同一 MAC/req/gen でも REPORT が異なれば検証材料は別物であり、
+    一方の判定を他方へ適用してはならない。evidence の意味は解釈
+    せず、JSON としての比較だけを行う（受信時刻は含めない）。
+    """
+    reports = []
+    for report in rec.get("reports") or []:
+        if isinstance(report, dict):
+            reports.append([report.get("detector_id"),
+                            report.get("trigger"),
+                            report.get("trigger_class"),
+                            report.get("reason"),
+                            report.get("evidence")])
+        else:
+            reports.append(report)
+    return json.dumps(
+        [reports, rec.get("reports_truncated"),
+         rec.get("verification_hold"), rec.get("trigger"),
+         rec.get("reason"), rec.get("evidence"), rec.get("ip"),
+         rec.get("device"), rec.get("history")],
+        sort_keys=True, ensure_ascii=False, default=str)
+
+
 def verify_loop(once=False):
     """qllm ユーザーで動かす検証ループ。pending を取り、共通規則＋
     対象 REPORT の検知器に対応する外部プロンプトで OpenAI API に
@@ -2981,13 +3166,19 @@ def verify_loop(once=False):
             continue
         episodes = {}
         for rec in res.get("pending", []):
-            key = (rec["mac"], rec.get("req"), rec.get("gen", 1))
+            # R32: グループ化は検証材料が同一のものだけ。同一
+            # MAC/req/gen でも REPORT が異なれば別々に検証し、
+            # verdict の適用先 executor もそのグループに限る。
+            # req/gen 照合自体は維持する。
+            key = (rec["mac"], rec.get("req"), rec.get("gen", 1),
+                   _verification_material(rec))
             episodes.setdefault(key, []).append(rec)
-        for (mac_key, req_key, gen_key), recs in episodes.items():
+        for (mac_key, req_key, gen_key, _material), recs \
+                in episodes.items():
             rec = recs[0]
             hold, prompts = verification_hold_for_episode(recs, conf)
             if hold:
-                warn_key = (mac_key, req_key, gen_key, hold)
+                warn_key = (mac_key, req_key, gen_key, _material, hold)
                 if now() - hold_warned.get(warn_key, 0) >= 300:
                     hold_warned[warn_key] = now()
                     print(f"verification held for {mac_key}: {hold}; "
