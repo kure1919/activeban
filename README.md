@@ -87,10 +87,14 @@ Rules:
   is logged. Only a *heavier* trigger class or a human can break a cooldown.
 - **Flap damping**: if releases repeat for one device (default 2), automatic
   response for that device stops and the case is escalated to the human.
-  The cooldown suppression deadline and the flap release count are
-  separate: expiry of the deadline permits re-ban but does not reset
-  the count, and a hold is cleared only by human `unhold` (which also
-  resets the count). Test-class releases and TTL expiry do not count.
+  The count is per ban episode (`req`) and trigger class: releasing
+  several executors of one episode — together or one by one, even
+  across a restart — counts once, while distinct episodes count
+  individually even in one bulk release. The cooldown suppression
+  deadline and the flap release count are separate: expiry of the
+  deadline permits re-ban but does not reset the count, and a hold is
+  cleared only by human `unhold` (which also resets the count).
+  Test-class releases and TTL expiry do not count.
   There is deliberately **no global ban cap** — if a vendor cloud is
   compromised, most of your IoT may need banning at once.
 - **Do-not-block list**: MACs in `policy.json` (routers, servers, phones, …)
@@ -99,12 +103,14 @@ Rules:
 - **TTL**: every ban expires (default 6 h). Expiry is not a "release" and
   carries no cooldown.
 - **Repeat reports**: a further report about an already-banned device
-  extends the TTL and is accumulated into the ban's report list and the
-  device history — never silently dropped. If the report's material
-  (detector, trigger, reason, evidence) differs from what is already
-  recorded, the verification generation advances and any earlier
-  verdict is refused as stale, so the final verdict reflects every
-  detector that spoke; an identical resend changes nothing.
+  extends the TTL and, when its material (detector, trigger, reason,
+  evidence) is new, is accumulated into the ban's report list and the
+  device history — never silently dropped. New material (including a
+  changed reported IP) advances the verification generation and any
+  earlier verdict is refused as stale, so the final verdict reflects
+  every detector that spoke; an identical resend changes no
+  verification material and does not rewind the recorded reason or
+  evidence to an older report.
 - **Fail-closed review**: if the LLM API is unreachable, bans stay in place.
 
 The LLM receives detection data as structured JSON. Device names and
@@ -115,9 +121,11 @@ judgement rules are detector-independent; detector-specific knowledge
 material) lives in administrator-installed external prompt files, chosen
 by the authenticated detector identity — a report cannot supply or
 select its own judgement rules, and `evidence` is opaque to the daemon.
-If a needed prompt file is missing or a report's detector is unknown,
-verification is held programmatically and the ban stands until a human
-or the TTL releases it.
+If a needed prompt file is missing or a report's detector is unknown
+or no longer registered (even if its prompt file remains),
+verification is held programmatically — the daemon's
+`verification_hold` is honoured by the verify loop and no API call is
+made — and the ban stands until a human or the TTL releases it.
 
 ### Device identity
 
