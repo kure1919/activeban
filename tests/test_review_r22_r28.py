@@ -99,6 +99,34 @@ def check(name, cond):
         print("FAIL:", name)
 
 
+
+def drive(d):
+    """R29 harness: IPC/Tick only accept and persist; physical
+    enforcement belongs to the Reconcile thread. These legacy
+    assertions expect enforcement to have converged, so drive one
+    reconcile pass after each handle/tick, simulating the reconcile
+    thread waking promptly on the save notification. Real-thread
+    behaviour (slow executor, concurrent IPC) is covered separately
+    in test_r29_r30.py. Machine reports carry the registered test
+    detector id, as SO_PEERCRED would supply in production."""
+    orig_handle, orig_tick = d.handle, d.tick
+
+    def handle(role, msg, detector_id=None):
+        if role == "machine" and detector_id is None:
+            detector_id = "test-detector"
+        res = orig_handle(role, msg, detector_id=detector_id)
+        d.reconcile_once()
+        return res
+
+    def tick(**kw):
+        orig_tick(**kw)
+        d.reconcile_once()
+
+    d.handle, d.tick = handle, tick
+    d.reconcile_once()  # startup overall reconciliation
+    return d
+
+
 def make_daemon(tmp, neigh=None, lease=None, extra_collector=None,
                 executors=None):
     activeban.STATE_PATH = os.path.join(tmp, "state.json")
@@ -145,6 +173,7 @@ def make_daemon(tmp, neigh=None, lease=None, extra_collector=None,
         "lang": "en", "cooldown_hours": 24, "flap_threshold": 2,
         "default_ttl_seconds": 21600, "min_ttl_seconds": 60,
         "max_ttl_seconds": 604800, "do_not_block": [PROTECTED],
+        "detectors": {"qdetect": "test-detector"},
         "trigger_classes": {"canary": "test", "behavior": "normal",
                             "intel": "high", "manual": "manual"},
         "executors": executors, "collector": collector,
@@ -155,7 +184,7 @@ def make_daemon(tmp, neigh=None, lease=None, extra_collector=None,
     if lease is not None:
         with open(collector["lease_path"], "w") as f:
             f.write(lease)
-    return activeban.Daemon(policy), scripts
+    return drive(activeban.Daemon(policy)), scripts
 
 
 def fake_targets(tmp, eid):
@@ -294,7 +323,7 @@ with tempfile.TemporaryDirectory() as tmp:
     with open(os.path.join(tmp, "fake-pihole.json.partial"), "w") as f:
         f.write(key)
     open(os.path.join(tmp, "fake-pihole.json.ban_fail"), "w").close()
-    d.reconcile(["pihole"])
+    d.reconcile_once()
     entry = d.state.data["applied"]["pihole"]["targets"].get(key)
     check("R25 partial target kept in cache as partial",
           entry is not None and entry.get("status") == "partial")
@@ -308,7 +337,7 @@ with tempfile.TemporaryDirectory() as tmp:
           entry is not None)
     # release can now succeed from the cache
     os.unlink(os.path.join(tmp, "fake-pihole.json.release_fail"))
-    d.reconcile(["pihole"])
+    d.reconcile_once()
     check("R25 cached partial target eventually released",
           key not in fake_targets(tmp, "pihole")
           and key not in d.state.data["applied"]["pihole"]["targets"])
@@ -326,7 +355,7 @@ with tempfile.TemporaryDirectory() as tmp:
     state = fake_targets(tmp, "nft-wan")
     state[key] = want - 1800
     json.dump(state, open(os.path.join(tmp, "fake-nft-wan.json"), "w"))
-    d.reconcile(["nft-wan"])
+    d.reconcile_once()
     check("R26 drifted actual timeout repaired",
           abs(fake_targets(tmp, "nft-wan")[key] - want) <= 5)
     # within readback tolerance: no re-apply
@@ -334,7 +363,7 @@ with tempfile.TemporaryDirectory() as tmp:
     state[key] = want - 3
     json.dump(state, open(os.path.join(tmp, "fake-nft-wan.json"), "w"))
     ops_before = fake_ops(tmp, "nft-wan").count("ban")
-    d.reconcile(["nft-wan"])
+    d.reconcile_once()
     check("R26 within-tolerance drift not re-applied",
           fake_ops(tmp, "nft-wan").count("ban") == ops_before)
 

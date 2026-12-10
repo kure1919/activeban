@@ -7,7 +7,6 @@
   "00:11:22:33:44:02"
  ],
  "flap_threshold": 2,
- "max_auto_reverify": 1,
  "ban_cmd": "/usr/local/sbin/activeban-ban",
  "release_cmd": "/usr/local/sbin/activeban-release",
  "role_users": {
@@ -41,7 +40,9 @@
   "neigh_path": "/var/lib/activeban/router_neigh.txt",
   "lease_path": "/var/lib/activeban/dhcp.leases",
   "interfaces": {
-   "br-lan.20": ["192.168.20.0/24"]
+   "br-lan.20": [
+    "192.168.20.0/24"
+   ]
   },
   "freshness_seconds": 900,
   "allowed_cidrs": [
@@ -50,5 +51,8 @@
   "static_protected_ips": [
    "192.168.20.1"
   ]
+ },
+ "detectors": {
+  "qdetect": "example-detector"
  }
 }

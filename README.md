@@ -94,16 +94,24 @@ Rules:
   carries no cooldown.
 - **Repeat reports**: a further report about an already-banned device
   extends the TTL and is accumulated into the ban's report list and the
-  device history — never silently dropped. If the ban was already
-  reviewed and the new report is of a kind not yet seen in this episode,
-  or of a heavier trigger class, the ban is queued for review once more
-  (at most `max_auto_reverify` times per episode), so the final verdict
-  reflects every detector that spoke.
+  device history — never silently dropped. If the report's material
+  (detector, trigger, reason, evidence) differs from what is already
+  recorded, the verification generation advances and any earlier
+  verdict is refused as stale, so the final verdict reflects every
+  detector that spoke; an identical resend changes nothing.
 - **Fail-closed review**: if the LLM API is unreachable, bans stay in place.
 
-The LLM receives detection data as structured JSON. Device names and DNS
-strings are attacker-controlled data: the review prompt treats them strictly
-as data, never as instructions.
+The LLM receives detection data as structured JSON. Device names and
+detector-observed strings are attacker-controlled data: the review prompt
+treats them strictly as data, never as instructions. The daemon's common
+judgement rules are detector-independent; detector-specific knowledge
+(how to read that detector's `evidence`, what counts as sufficient
+material) lives in administrator-installed external prompt files, chosen
+by the authenticated detector identity — a report cannot supply or
+select its own judgement rules, and `evidence` is opaque to the daemon.
+If a needed prompt file is missing or a report's detector is unknown,
+verification is held programmatically and the ban stands until a human
+or the TTL releases it.
 
 ### Device identity
 
@@ -153,15 +161,16 @@ surface. activeban uses a **DNS canary** instead:
   `http://canary.activeban.invalid/` in a browser fires the DNS query
   first; the page failing to load is expected.
 - The ban runs the full pipeline — enforcement, Talk notification, LLM
-  review — and the reviewer is instructed (on the trusted prompt side) to
-  release a matching canary as a deliberate test probe.
+  review — and the reviewer is instructed, by that detector's external
+  prompt file, to release a matching canary as a deliberate test probe
+  (the canary rule is detector knowledge, not daemon knowledge).
 - `canary` maps to a dedicated `test` class in `policy.json`: releasing a
   test ban sets **no cooldown** and does not count toward flap damping,
   so the probe can be re-run immediately. Protected MACs are still
   refused, as for every trigger.
 
 Details and the staged procedure are in
-[`docs/integration.md`](docs/integration.md) §7.
+[`docs/integration.md`](docs/integration.md) §7–8.
 
 ## Layout
 
@@ -172,7 +181,7 @@ Details and the staged procedure are in
   stub-based test suite for the Pi-hole pair in `fw.d/pihole-tests/`
 - `examples/` — sample configuration files (`policy.example.json`,
   `nextcloud.example.json`, `llm.example.json`, `openai.key.example`,
-  `pihole.example.conf`)
+  `pihole.example.conf`, `detector-prompt.example.txt`)
   and integration helpers, including the SSH forced-command receiver
   for a detector on another host
 - `systemd/` — `activeban.service` (daemon, unprivileged user) and
