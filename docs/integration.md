@@ -373,7 +373,7 @@ Commands implemented by the daemon are:
 |---|---|---|
 | `report` | intended for `machine` | Submit a detection event for immediate ban. |
 | `ban` | `human` | Manual ban. |
-| `release` | `llm`, `human` | Release a ban, subject to origin rules. |
+| `release` | `human` | Release a ban. The LLM is verdict-only and cannot release directly (IPC contract change, R34). |
 | `verdict` | `llm` | Submit the post-ban LLM verdict. |
 | `pending` | `llm`, `human` | List machine bans awaiting verification. |
 | `status` | any recognized role | Return bans, cooldowns, and holds. |
@@ -774,8 +774,17 @@ rollback. A human ban replaces a machine ban outright (no expiry
 max, no revival of the old machine ban). Release is command
 deletion; re-ban suppression stays with the existing cooldown/hold
 rules. Roles are enforced per operation: machine = report only,
-LLM = release/keep of machine bans only (verdicts must carry the
-episode `req`/`gen` from `pending`), human = ban/release/unhold.
+LLM = verdict only (release/keep of machine bans, verdicts must carry
+the episode `req`/`gen` from `pending`; direct `release` by the LLM
+is refused, so it cannot bypass the req/gen match or the
+truncated-report / unknown-detector / human-ban / provisional-ban
+restrictions — IPC contract change, R34), human = ban/release/unhold.
+Human release and TTL expiry are unaffected by the verdict holds.
+Cooldown suppression (`until`) and flap release accumulation
+(`count`, threshold `flap_threshold`, default 2) are separate: the
+deadline expiring permits re-ban without resetting the count, a hold
+is cleared only by human `unhold` (which resets the count), and
+test-class releases and TTL expiry do not increment the count (R40).
 
 ### Executor registry (`policy.json`)
 
@@ -904,9 +913,8 @@ a real pair swapped into the slot is kept, never overwritten.
 ### IPC notes
 
 `report`/`ban` accept `executors: [...]` (or `executor: "..."`);
-omitted means every permitted executor. `release` omitted means all
-executors of that MAC, judged individually (an LLM release skips
-human commands). `ok: true` means the command was **accepted and
+omitted means every permitted executor. `release` (human only)
+omitted means all executors of that MAC, judged individually. `ok: true` means the command was **accepted and
 persisted**; the response carries `enforcement: "pending"`,
 `applied: false`, `confirmed: false`, `partial: null` because physical
 application is the Reconcile thread's work, confirmed afterwards via
@@ -947,7 +955,22 @@ deep snapshots, never mutable references. Saving goes through one path
 only. On save failure the old committed state stands; if the commit
 outcome is unknown (e.g. directory fsync failure after rename), every
 thread stops changing/enforcing until the committed state can be
-reloaded. External executors, SSH, notifications, and observation
+reloaded. Candidate generation re-checks the confirmed state under
+the same lock, a commit attempted while the outcome is unknown is
+refused rather than overwriting the disk state from stale memory,
+Tick aborts its remaining stages after a mid-tick unknown commit,
+and the Reconciler re-checks before each external operation and
+starts no new operation while unconfirmed; an in-flight operation's
+result is merged only into the `applied` cache of the reloaded
+state, never back into commands (R33). If a command changes during
+reconciliation (ban/release/TTL/target change), that executor's
+result is `confirmed: false` with status `pending` until the next
+pass converges to the latest commands (R36). Identification
+freshness is evaluated per source — neighbor/lease mtime deadlines
+and individual lease expiries — separately from protection-set
+completeness, so an expired observation is not used for new
+identification even when another source is already down; losing an
+observation alone never deletes an existing target (R35). External executors, SSH, notifications, and observation
 reads never run under the state lock. The Reconciler computes from a
 snapshot, re-checks the latest desired state immediately before each
 external operation (a released/expired/protection-discovered ban is
@@ -997,7 +1020,8 @@ one UID are one detector.
 
 Automatic LLM release is **held programmatically** — the LLM is not
 called and `verified` stays unset for retry — when a needed prompt
-file is missing/unreadable/empty, when any report's detector is
+file is missing/unreadable/empty or not valid UTF-8 (other detectors'
+verification continues), when any report's detector is
 unknown or unregistered, or when the report list was truncated at its
 retention cap (`reports_truncated: true` on the command). The daemon
 also refuses a verdict for such episodes. Human release and TTL expiry
@@ -1010,7 +1034,12 @@ Verification generations: if an added report's material
 without interpreting evidence) differs from every recorded report, the
 generation advances and earlier verdicts are refused as stale.
 Identical resends, receipt-time differences, and TTL extension alone
-do not advance it.
+do not advance it. The verification loop groups commands for one LLM
+judgement only when their verification material (reports, reason,
+evidence, device context) is identical; commands sharing
+MAC/`req`/`gen` but carrying different reports are verified
+separately per executor, so one verdict never releases another
+command's material (R32).
 
 ### Deployment checklist for detector prompts
 

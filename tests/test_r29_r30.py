@@ -186,11 +186,15 @@ with tempfile.TemporaryDirectory() as tmp:
               res2["ok"] and time.monotonic() - t0 < 1.0
               and MAC in d.state.data["bans"]
               and MAC2 in d.state.data["bans"])
+        # 遅延 executor の ban は直列で2件×2秒かかる。既定の8秒
+        # 待ちでは負荷時に固定遅延だけで予算を使い切り、早期起床
+        # の成否と無関係に落ちる。周期60秒より十分短い20秒を
+        # 上限とし、「周期を待たずに適用される」ことを見る。
         check("R29 early wake applies without waiting for period",
               wait_for(lambda: ("mac:" + MAC)
                        in fake_targets(tmp, "pihole")
                        and ("mac:" + MAC2)
-                       in fake_targets(tmp, "pihole")))
+                       in fake_targets(tmp, "pihole"), timeout=20.0))
         check("R29 applied merge kept both commands",
               MAC in d.state.data["bans"]
               and MAC2 in d.state.data["bans"])

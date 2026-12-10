@@ -39,7 +39,8 @@ The daemon accepts commands on a Unix socket and maps the peer UID
 (`SO_PEERCRED`) to a role. Authority therefore comes from the OS account,
 never from request parameters: a compromised detector can spam events but
 cannot release anything; a prompt-injected LLM can at worst release machine
-bans, never human bans, and every release it makes starts a cooldown that
+bans through a `req`/`gen`-matched verdict (direct release is refused),
+never human or provisional bans, and every release it makes starts a cooldown that
 prevents the detector from immediately re-banning the same device for the
 same reason.
 
