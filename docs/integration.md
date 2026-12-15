@@ -4,7 +4,7 @@ This document is the implementation contract for connecting three things to
 activeban:
 
 1. a **detector**, which submits an event;
-2. an **enforcement command pair**, which applies and removes a ban;
+2. an **executor command**, which applies and removes bans per unit;
 3. a detector on **another host**, which reaches activeban through SSH.
 
 The design rationale is in [`design.md`](design.md). This guide is about the
@@ -19,7 +19,7 @@ same host:
       ▼
   CLI ── Unix socket / SO_PEERCRED ──▶ activeban daemon
                                            │
-                                           ├─▶ ban_cmd / release_cmd
+                                           ├─▶ executor commands (Unit interface)
                                            ├─▶ Nextcloud Talk API (HTTPS)
                                            └─▶ state + append-only log
 
@@ -385,143 +385,142 @@ from the connecting process's UID.
 
 ---
 
-## 4. Enforcement command contract
+## 4. Executor command contract (Unit interface)
+
+Every executor speaks the same Unit interface. There is no legacy
+`ban_cmd` / `release_cmd` pair, no interface-selection key, and no
+compatibility with old daemon/policy/state/interface versions:
+unknown policy keys (including `ban_cmd`, `release_cmd`,
+`legacy_executor`, `interface`, `units`) are a startup error, and a
+state file whose schema is not the current version (3) fails to
+start. Breaking changes are documented with their update procedure
+(section 7) instead of migrated.
 
 ### Configuration
 
-`policy.json` names exactly one executable path for each direction:
+Executors are registered in `policy.json` (section 7):
 
 ```json
 {
-  "ban_cmd": "/usr/local/sbin/activeban-ban",
-  "release_cmd": "/usr/local/sbin/activeban-release"
+  "executors": {
+    "pihole":     {"enabled": true,  "command": "/usr/local/sbin/activeban-pihole"},
+    "nft-wan":    {"enabled": false, "target_type": "ip",
+                   "command": "/usr/local/sbin/activeban-ip"},
+    "flint-kick": {"enabled": false, "command": "/usr/local/sbin/activeban-flint",
+                   "timeout_seconds": 60}
+  }
 }
 ```
 
-These values are executable paths, not shell command lines. activeban does
-not append policy-defined arguments and does not invoke a shell. Install
-one selected pair from `fw.d/` under those names, or write a custom pair
-from the included templates:
-
-```text
-fw.d/activeban-ban-template
-fw.d/activeban-release-template
-```
+`command` is an executable path, not a shell command line; the daemon
+never invokes a shell. The unit composition is **not** in policy:
+the executor is the source of truth for which units it manages, and
+the daemon does not know what a unit is. Shipped unit assignments:
+Pi-hole — one unit per configured server (unit id is the server
+URL); nft-wan — one unit (the gateway); flint-kick — one unit per
+BSS.
 
 ### Invocation
 
-The daemon runs the commands as its own service user (`quarantine` in the
-included systemd unit), captures stdout and stderr, and applies a
-30-second timeout.
-
-#### Ban
-
-```text
-activeban-ban MAC IP TTL_SECONDS
-```
-
-| Argument | Value |
-|---|---|
-| `$1` | MAC, uppercase `AA:BB:CC:DD:EE:FF` |
-| `$2` | IP recorded at detection time, or an empty string |
-| `$3` | TTL in decimal seconds |
-
-#### Release
+The daemon runs the command as its own service user (`quarantine` in
+the included systemd unit), captures stdout and stderr, and applies
+the executor's timeout (`timeout_seconds`, per-executor over common
+over the 20-second default).
 
 ```text
-activeban-release MAC IP
+<command> check
+<command> ban     <mac|ip> <target> <ttl_seconds> --units '["<unit>",...]'
+<command> release <mac|ip> <target>               --units '["<unit>",...]'
 ```
 
-| Argument | Value |
-|---|---|
-| `$1` | MAC, uppercase `AA:BB:CC:DD:EE:FF` |
-| `$2` | IP recorded for the ban, or an empty string |
+- `check` takes no arguments and reports **every unit the executor
+  manages**, including units it currently cannot observe
+  (`success: false`). A unit missing from the response is unknown to
+  the daemon; if the daemon holds applied records for it, they are
+  kept, not deleted.
+- `ban` / `release` act only on the named units. An unknown or
+  deliberately stopped unit fails as that unit only
+  (`success: false`); the other named units still run. Units are
+  independent: partial success is kept and recorded per unit, never
+  rolled back.
+- `ttl_seconds` is the remaining logical ban lifetime. Re-banning
+  with a new TTL updates the expiry through the same call.
+- `release` of a target confirmed absent on a unit succeeds without
+  physical action.
+- A target type the executor does not handle is a whole-command
+  `not_applicable` (rc 3, no per-unit results, nothing recorded);
+  `target_type` routing means this does not normally occur.
 
-### Exit status and state
+### Response and exit status
 
-- Exit `0` means the requested network state is in effect.
-- Any non-zero exit, execution error, or timeout means failure.
-- If a **ban** command fails, activeban logs `fw_exec` / `ban_failed` and
-  does **not** record the device as banned.
-- If a **release** command fails, activeban logs `fw_exec` /
-  `release_failed` and keeps the ban in its state, so a later release or
-  TTL tick can retry.
-- stdout is not part of the protocol. stderr is truncated in the daemon log;
-  write diagnostics to stderr or to the command's own log, not stdout.
+The last stdout line is machine-readable JSON; stderr is diagnostics
+only.
 
-A successful CLI result therefore means both that the daemon accepted the
-operation and that the enforcement command reported success. Separately
-verify the router/AP state during first installation; an implementation can
-always return `0` incorrectly.
+```json
+{"status":"partial","op":"ban","target_type":"mac","target":"aa:bb:cc:dd:ee:01",
+ "results":[{"unit":"<unit-a>","success":true},
+            {"unit":"<unit-b>","success":false}]}
+{"status":"unknown","op":"check",
+ "units":[{"unit":"<unit-a>","success":true,
+           "targets":[{"type":"mac","value":"aa:bb:cc:dd:ee:01"}]},
+          {"unit":"<unit-b>","success":false}]}
+```
+
+| rc | status | Meaning |
+|---:|---|---|
+| 0 | `ok` | Every named unit succeeded / every managed unit observed, no configuration anomaly |
+| 1 | `partial` / `failed` | Some or all named units could not be confirmed |
+| 3 | `not_applicable` | Target type not handled by this executor |
+| 4 | `unknown` | Observation impossible (failed unit or configuration anomaly in `check`), or result unknown |
+
+Per-unit `success` is a boolean only. `ban` success means this call
+applied the ban on that unit — discovering a pre-existing ban is not
+success. In `check`, `success: true` with an empty `targets` list is
+the only confirmed-empty observation; a failed unit carries no
+`targets` key, and an overall `unknown` is never upgraded to `ok`
+from individual unit successes. Managing zero units is a
+configuration anomaly: report `check` as overall `unknown`, never
+`ok` with empty units.
 
 ### Implementation requirements
 
-An enforcement pair must:
+An executor must:
 
-- be executable by the daemon user;
-- be idempotent in both directions — banning an already-banned MAC and
-  releasing a non-banned MAC should succeed;
-- finish within 30 seconds and never wait for interactive input;
-- use absolute paths and not depend on the current working directory or a
-  login shell environment;
-- treat the MAC as the identity and the IP as detection-time context;
-- either honour the TTL itself or ensure the daemon's release call can
-  remove the state after TTL expiry;
-- fail with a non-zero exit when the target cannot be reached or the
-  requested change cannot be confirmed;
-- keep router/AP credentials outside `policy.json` and preferably outside
-  the command body.
+- be executable by the daemon user, finish within its timeout, and
+  never wait for interactive input;
+- use absolute paths and not depend on the current working directory
+  or a login shell environment;
+- be idempotent per unit in both directions;
+- validate its arguments strictly (argument count and order,
+  `--units` JSON, target and TTL form) and refuse empty, duplicated,
+  or malformed unit lists without acting on everything by default;
+- guarantee its own configuration completeness: a configuration it
+  cannot load, or an anomaly such as an unregistered unit appearing,
+  is reported as overall `unknown` in `check` (known units'
+  observations are kept), never silently dropped;
+- keep router/AP credentials outside `policy.json` and preferably
+  outside the command body.
 
-Router-based examples read a shell fragment from:
+Executor-specific configuration lives in:
 
 ```text
 /etc/activeban/fw-target.conf
 ```
 
-with values such as:
-
-```sh
-FW_HOST=192.168.1.1
-FW_USER=admin
-FW_KEY=/etc/activeban/router_key
-# Wi-Fi pair only; space-separated hostapd interface names:
-WIFI_IFACES="wlan0 wlan1"
-# Webhook pair only; URLs POSTed to on ban / release:
-WEBHOOK_BAN_URL="http://homeassistant.local:8123/api/webhook/activeban-ban"
-WEBHOOK_RELEASE_URL="http://homeassistant.local:8123/api/webhook/activeban-release"
-# WEBHOOK_HEADER="Authorization: Bearer TOKEN"
-# Pi-hole pair only; ALL listed instances are updated on every
-# ban/release, and the operation fails (with rollback) if any one of
-# them cannot be confirmed:
-PIHOLE_URLS="https://192.168.1.53:8443 https://192.168.1.54:8443"
-PIHOLE_PASSWORD="..."        # application password, same on all instances
-# PIHOLE_GROUP="activeban-banned"
-# PIHOLE_CACERT="/etc/activeban/pihole-ca.pem"
-```
-
-The Pi-hole pair only *parses* this file for its `PIHOLE_*` keys; it
-never executes it. Because `PIHOLE_PASSWORD` is a credential, keep
+for example the Pi-hole instances (`PIHOLE_*`; see
+`examples/pihole.example.conf` and the script header). The Pi-hole
+executor only *parses* this file for its `PIHOLE_*` keys; it never
+executes it. Because `PIHOLE_PASSWORD` is a credential, keep
 `fw-target.conf` owned by root and readable only by the daemon user
-(mode `640`) once the Pi-hole pair is in use.
+(mode `640`) once the Pi-hole executor is in use.
 
-Because the examples source this file as shell, protect it as trusted local
-configuration and restrict its permissions. The SSH key it points to should
-be dedicated to this enforcement purpose where the target supports that.
+### Included executors
 
-### Included enforcement pairs
-
-Install one ban script and its matching release script under the fixed
-names `activeban-ban` and `activeban-release`.
-
-| Pair suffix | Target | Behaviour | TTL / persistence notes |
+| Executor | Units | Behaviour | TTL / persistence notes |
 |---|---|---|---|
-| `log` | none | Appends the intended action to a log. Safe default for first setup. | No network effect. Log path can be overridden with `ACTIVEBAN_FW_LOG`. |
-| `asus` | ASUS router over SSH | Adds/removes an iptables `FORWARD` MAC DROP rule. | Router rules may persist across daemon restarts; TTL and removal are daemon-driven. Verify AiMesh and reboot behaviour on the actual router. |
-| `flint` | OpenWrt over SSH | Adds/removes a MAC in the nftables set `inet activeban quarantine`. | Passes TTL to nft as an element timeout as well. The dedicated table/set/chain must be created first and recreated after reboot; see the script header. |
-| `wifi` | OpenWrt hostapd over SSH | Adds/removes a MAC in hostapd's deny ACL and deauthenticates on ban. | Runtime-only: hostapd restart clears it. Applies only to clients of that AP. |
-| `webhook` | any HTTP endpoint | POSTs a JSON event (`action`, `mac`, `ip`, `ttl_seconds`) to a configured URL. The far end decides what a ban means: a Home Assistant automation switching a smart plug off, a managed switch API, a ticket for a human. | The far end holds the state; TTL and release are daemon-driven. HTTP status ≥ 400 counts as failure. Guard the URL: it holds ban power. |
-| `pihole` | Pi-hole v6, all configured instances (REST API) | Assigns the client, keyed by MAC, exclusively to a dedicated group whose only list entry is a deny-all regex (`.*`); release removes the assignment (deleting the client entry when the ban group was its only group). Every instance is updated, or the operation fails and already-updated instances are rolled back — a device uses whichever resolver answers, so a one-sided ban would leak. Success is judged by re-reading the client entry on each instance. | The group and regex entry persist on each Pi-hole; membership is daemon-driven via release/TTL. DNS-layer only: it stops name resolution for devices that use Pi-hole, not direct-IP traffic or DNS-over-HTTPS to an outside resolver. The pair owns the Pi-hole client entry of any MAC it bans. Configuration (`PIHOLE_*`) and the app-password / `app_sudo` notes are in the script header and `examples/pihole.example.conf`. |
-| `template` | custom | Argument-checked starting point that deliberately exits `1` until implemented. | Replace the placeholder with a real, idempotent action. |
+| `fw.d/activeban-pihole` | one per configured Pi-hole server (unit id = server URL) | Assigns the client, keyed by MAC, exclusively to a dedicated group whose only list entry is a deny-all regex (`.*`); release removes the assignment (deleting the client entry when the ban group was its only group). Success is judged by re-reading the client entry on that server. A one-sided success is kept as that unit's applied record and the other unit is repaired by reconcile — there is no cross-unit rollback. | The group and regex entry persist on each Pi-hole; membership is daemon-driven via release/TTL. DNS-layer only: it stops name resolution for devices that use Pi-hole, not direct-IP traffic or DNS-over-HTTPS to an outside resolver. The executor owns the Pi-hole client entry of any MAC it bans. |
+| `fw.d/activeban-ip` (nft-wan) | one (the gateway) | nft forward drop on the gateway via an SSH forced command, with CIDR/protected-IP guards. | Passes TTL to nft as an element timeout (daemon TTL + grace) as well. **Not yet verified on real hardware**; bench it (offload, fw4 priority, NAT matching) and use `ACTIVEBAN_DRY_RUN=1` first. See the script header. |
+| flint-kick | one per BSS | hostapd deny + deauthenticate. | Registered `enabled: false` until the bench work (including physical-TTL verification) is done. |
 
 ---
 
@@ -536,7 +535,7 @@ names `activeban-ban` and `activeban-release`.
 | `default_ttl_seconds` | Ban lifetime when an event/manual ban does not supply one. |
 | `min_ttl_seconds`, `max_ttl_seconds` | Clamp applied to every supplied TTL (defaults 60 and 604800). A detector cannot create a near-zero or effectively permanent ban. |
 | `flap_threshold` | Number of releases after which a device is held for human judgement. |
-| `ban_cmd`, `release_cmd` | Enforcement executable paths. |
+| `executors` | Executor registry: per executor `enabled`, `command` (absolute path), `target_type`, `target_all`, `include`, `exclude`, `timeout_seconds`. Unit composition is not configured here; the executor owns it (section 4/7). Old `ban_cmd` / `release_cmd` keys are rejected. |
 | `role_users` | Map of local usernames to `machine` or `llm`. Root is always `human`. |
 | `detectors` | Map of local usernames to detector IDs, e.g. `{"qdetect": "drift2alert"}`. The daemon stamps each report with the detector ID of the authenticated UID (`SO_PEERCRED`); a `detector_id` field in the report body is ignored. Registration alone grants no role — `machine` still comes only from `role_users`. Different detectors that need different judgement rules need different UIDs. An unregistered machine can still ban, but LLM auto-release is held. |
 | `reconcile_interval_seconds` | Period of the Reconcile thread's overall reconciliation (default 60). Command saves also wake it early; the period is not replaced by the wake. |
@@ -638,8 +637,9 @@ notifies the human, and returns
 Do not connect a real detector and a real router at the same time on the
 first attempt. Stage it:
 
-1. Install the **log** enforcement pair and confirm `policy.json` points to
-   it.
+1. Install with every executor `enabled: false` in `policy.json`.
+   Commands are then accepted and recorded with enforcement pending,
+   but nothing is physically applied.
 2. Put one sacrificial test MAC in the normal blockable set and one router
    or server MAC in `do_not_block`.
 3. Start `activeban.service`; the verify service can wait until the basic
@@ -659,12 +659,12 @@ first attempt. Stage it:
      --ttl 60
    ```
 
-   Check for `"ok": true`, then inspect `activeban.py status` and the log
-   enforcement file (`/var/log/activeban-fw.log` by default).
+   Check for `"ok": true`, then inspect `activeban.py status`
+   (enforcement stays pending while no executor is enabled).
 6. Confirm the test ban is released after the TTL, or release it as root.
-7. Replace the log pair with one real enforcement pair. Repeat the same
-   test and verify the state on the router/AP itself, not only in
-   activeban's status.
+7. Configure and enable one real executor. Repeat the same test and
+   verify the state on the router/AP itself, not only in activeban's
+   status.
 8. Test a deliberate enforcement failure (for example, a temporarily wrong
    target host in a staging configuration) and confirm the report returns
    `"ok": false` and no ban is recorded.
@@ -739,20 +739,21 @@ reason string.
   likewise not refused by an existing cooldown from another class
   (a human hold still refuses it).
 - Everything else is unchanged: protected MACs are still refused, the
-  ban still goes through the real enforcement pair, Talk notifications
+   ban still goes through the real executor, Talk notifications
   still fire, and the LLM still performs the post-ban verification
   (for a matching canary, the detector's external prompt file
   instructs it to release).
 
 ### Procedure and limits
 
-1. Run the first probes with the **log** enforcement pair. Any blockable
-   device that can issue a DNS query works as the probe device.
-2. Confirm the full loop in order: DNS query → report accepted → ban
-   logged → Talk ban notice → LLM verdict release → Talk release notice.
+1. Run the first probes with every executor disabled (command
+   accepted, enforcement pending). Any blockable device that can
+   issue a DNS query works as the probe device.
+2. Confirm the full loop in order: DNS query → report accepted →
+   Talk ban notice → LLM verdict release → Talk release notice.
 3. Re-run the probe immediately and confirm it is accepted again
    (no cooldown refusal in the response JSON).
-4. Repeat once with the real enforcement pair and a sacrificial device,
+4. Repeat once with a real executor enabled and a sacrificial device,
    and verify the state on the router/AP itself.
 5. Limits: the probe device must actually use the observed resolver —
    a client doing DNS-over-HTTPS to an outside resolver bypasses the
@@ -762,9 +763,10 @@ reason string.
 
 ---
 
-## 7. Independent executors (current architecture)
+## 7. Independent executors
 
-Enforcement is no longer a single ban/release pair. The daemon owns
+Enforcement is delegated to independent executors, all speaking
+the Unit interface of section 4. The daemon owns
 **commands** — one per (MAC, executor) — as the source of truth,
 persists a command before any external execution, and reconciles
 each registered executor's desired target set against its actual
@@ -793,7 +795,7 @@ test-class releases and TTL expiry do not increment the count (R40).
   "executors": {
     "pihole":     {"enabled": true,
                    "command": "/usr/local/sbin/activeban-pihole"},
-    "nft-wan":    {"enabled": true,
+    "nft-wan":    {"enabled": true, "target_type": "ip",
                    "command": "/usr/local/sbin/activeban-ip"},
     "flint-kick": {"enabled": false,
                    "command": "/usr/local/sbin/activeban-flint"}
@@ -808,10 +810,12 @@ test-class releases and TTL expiry do not increment the count (R40).
 }
 ```
 
-Per executor: `enabled`, `command` (absolute path), `target_all`
-(default **true** — an omitted value allows every device, so a
-configuration mistake acts loudly rather than silently doing
-nothing), `include`, `exclude` (exclude always wins).
+Per executor: `enabled`, `command` (absolute path), `target_type`,
+`target_all` (default **true** — an omitted value allows every
+device, so a configuration mistake acts loudly rather than silently
+doing nothing), `include`, `exclude` (exclude always wins), and
+`timeout_seconds`. There is no interface-selection key and no unit
+list in policy.
 `do_not_block` wins over every executor. Invalid registry entries
 are rejected whole; there is no partial adoption or fallback.
 Disabling an executor, excluding a device, or adding it to
@@ -819,46 +823,57 @@ Disabling an executor, excluding a device, or adding it to
 state; re-permitting never revives an old command. Keep an
 executor's definition until its residual bans are released.
 
-A policy with only the legacy `ban_cmd`/`release_cmd` pair still
-works: it is synthesised as one legacy executor (id `pihole`,
-override with `legacy_executor`) without `check`, reconciled from
-the daemon's applied cache with idempotent operations only.
-Existing state files migrate automatically (schema 2, backup at
-`state.json.v1.bak`, origins/expiries/cooldowns/history preserved).
+**Breaking change — no compatibility.** A policy containing the old
+`ban_cmd` / `release_cmd` / `legacy_executor` keys, an `interface`
+key, or a unit list is rejected at startup, as is a state file whose
+schema is not the current version (3). There is no migration, no
+automatic restore, and no legacy executor. Update procedure: back
+up `policy.json` and `state.json` before deploying; draining is
+recommended (disable the executors, let reconcile release every
+self-applied ban, confirm the applied records are empty, then
+switch). If you initialise state, release existing self-applied
+bans first — never delete only the release-responsibility records,
+or physical bans remain with nobody left to release them. To roll
+back, restore the old binary, the old policy, and the backed-up
+state together; never mix generations.
 
 ### Executor script contract
 
-```text
-<command> ban|release <ip|mac> <target> [ttl_seconds]
-<command> check
-```
+Section 4 is the contract: `check` with no arguments reporting every
+managed unit, `ban` / `release` naming units with `--units`, per-unit
+`success` booleans in `results`, exit codes 0 / 1 / 3 / 4
+(`ok` / `partial`|`failed` / `not_applicable` / `unknown`).
+Operations are idempotent per unit; unknown is never treated as
+empty or as success; partial success is kept per unit and repaired
+by reconcile, never rolled back. Shipped executors:
 
-Exit codes: `0` success, `3` not applicable, `4` unknown, other =
-failure. The last stdout line is machine-readable JSON; `check`
-returns `{"status":"ok","targets":[{"type","value","expires_at"}]}`.
-Operations are idempotent; unknown is never treated as empty or as
-success. Shipped executors:
+- `fw.d/activeban-pihole` — one unit per configured Pi-hole server
+  (unit id is the server URL). `check` reads back the managed set
+  from every server and reports it per unit; a target present on
+  only some servers is simply present on those units, and reconcile
+  re-bans the units where a desired target is absent and releases
+  undesired ones where present. An unreachable server makes that
+  unit `success: false` and the overall check `unknown`, never an
+  empty set. IP targets (router DNS-only, keyed by the source IP
+  Pi-hole actually sees) work only with `PIHOLE_IP_TARGETS=1` in
+  fw-target.conf — enable it only when that IP is a single device's
+  source; a shared source would DNS-block everything behind it. IP
+  release works regardless of the flag. **Not yet verified on real
+  hardware** for the IP-target path.
+- `fw.d/activeban-ip` — nft-wan forward drop on the gateway (one
+  unit) via an SSH forced command, with CIDR/protected-IP guards and
+  nft element timeouts (daemon TTL + grace). **Not yet verified on
+  real hardware**; bench it (offload, fw4 priority, NAT matching)
+  and use `ACTIVEBAN_DRY_RUN=1` first. See the script header.
+- `flint-kick` (hostapd deny + deauth, one unit per BSS) is not
+  implemented yet; register it `enabled: false` until the bench work
+  is done.
 
-- `fw.d/activeban-pihole` — wraps the Pi-hole pair (pair-internal
-  rollback unchanged). `check` reads back the managed set from every
-  instance: `targets` are confirmed on all instances,
-  `partial_targets` are present on only some (or non-exclusively);
-  the daemon repairs desired partials by re-ban and releases
-  undesired ones. An unreachable instance makes check `unknown`,
-  never an empty set. IP targets (router DNS-only, keyed by the
-  source IP Pi-hole actually sees) work only with
-  `PIHOLE_IP_TARGETS=1` in fw-target.conf — enable it only when
-  that IP is a single device's source; a shared source would
-  DNS-block everything behind it. IP release works regardless of
-  the flag. **Not yet verified on real hardware** for the IP-target
-  path.
-- `fw.d/activeban-ip` — nft-wan forward drop on the gateway via an
-  SSH forced command, with CIDR/protected-IP guards and nft element
-  timeouts (daemon TTL + grace). **Not yet verified on real
-  hardware**; bench it (offload, fw4 priority, NAT matching) and
-  use `ACTIVEBAN_DRY_RUN=1` first. See the script header.
-- `flint-kick` (hostapd deny + deauth) is not implemented yet;
-  register it `enabled: false` until the bench work is done.
+Applied records are per unit and carry a copy of the executor's
+`command` and `timeout_seconds`, so a retired executor (removed from
+the registry) keeps being observed and released through its copied
+command until its records are gone. `not_applicable` (rc 3) is a
+whole-command result and is never persisted.
 
 ### Provisional IP bans and the collector
 
@@ -898,17 +913,13 @@ from being installed — and the script exits non-zero if any
 configured feed failed. IP-target release only acts on recorded
 targets, never on current attribution alone.
 
-`deploy.sh` installs the executors above (plus the Pi-hole pair
-scripts the `activeban-pihole` wrapper delegates to), the collector
-program, and `everytrust_resolver.py` when present in the
-repository, all into `/usr/local/sbin/`. Installing is not
-enabling: executor enablement stays in `policy.json`, which
-`deploy.sh` does not edit on its own, and scheduling the collector
-(keys, `COLLECT_*` environment, timer/cron) is operator work.
-State files are never touched by a re-deploy, and the log pair is
-installed into the legacy `activeban-ban` / `activeban-release`
-slot only when that slot is empty or already holds the log pair —
-a real pair swapped into the slot is kept, never overwritten.
+`deploy.sh` installs the executors above, the collector program,
+and `everytrust_resolver.py` when present in the repository, all
+into `/usr/local/sbin/`. Installing is not enabling: executor
+enablement stays in `policy.json`, which `deploy.sh` does not edit
+on its own, and scheduling the collector (keys, `COLLECT_*`
+environment, timer/cron) is operator work. State files are never
+touched by a re-deploy. There is no legacy pair slot.
 
 ### IPC notes
 
@@ -938,13 +949,14 @@ The daemon runs three responsibilities on separate threads:
 |---|---|---|
 | IPC (main) | input validation, authority/protection/cooldown/hold judgement, command registration and cancellation, persistence, `status`/`pending` | execute executors, wait for reconciliation |
 | Tick | identification snapshot refresh, target-set maintenance, provisional merge, permission-revocation and TTL/cooldown sweeps | execute executors, depend on IPC traffic |
-| Reconcile (single) | desired-vs-actual comparison for every registered **and retired** executor, `ban`/`release`/`check`, result recording and retry | issue new ban commands, re-judge authority/cooldown |
+| Reconcile (per executor) | desired-vs-actual comparison per unit for every registered **and retired** executor, `ban`/`release`/`check`, result recording and retry | issue new ban commands, re-judge authority/cooldown |
 
-Physical enforcement happens only on the single Reconcile thread; there
-are no per-executor workers and no generic job queue. It reconciles
-overall at startup and then on its own period
-(`reconcile_interval_seconds`); a successful command save also wakes it
-early via an event, which does not replace the periodic overall pass.
+Physical enforcement happens only on the Reconcile threads — one per
+executor, serial within an executor and parallel across executors;
+there is no generic job queue. Each reconciles at startup and then
+on its own period (`reconcile_interval_seconds`); a successful
+command save also wakes it early via an event, which does not
+replace the periodic pass.
 There is no overall time budget or operation-count limit — only the
 per-command executor timeout. Periods use monotonic time; ban expiries
 are absolute times.
@@ -959,7 +971,7 @@ reloaded. Candidate generation re-checks the confirmed state under
 the same lock, a commit attempted while the outcome is unknown is
 refused rather than overwriting the disk state from stale memory,
 Tick aborts its remaining stages after a mid-tick unknown commit,
-and the Reconciler re-checks before each external operation and
+and each Reconciler re-checks before each external operation and
 starts no new operation while unconfirmed; an in-flight operation's
 result is merged only into the `applied` cache of the reloaded
 state, never back into commands (R33). If a command changes during

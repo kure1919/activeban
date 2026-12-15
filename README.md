@@ -26,24 +26,29 @@ and pluggable:
 - **Enforcement** is delegated to registered executor commands
   (independent executors: Pi-hole DNS ban, nft WAN drop, Wi-Fi kick),
   each reconciled separately against the daemon's command state;
-  partial failure keeps the successful defences. The legacy
-  `ban_cmd` / `release_cmd` pair still works as a single executor.
-  See `docs/integration.md` section 7.
-  Example scripts are included for:
-  - log-only (default, safe)
-  - ASUS routers — SSH + iptables (WAN block)
-  - OpenWrt — SSH + nftables (WAN block, TTL also enforced by nft itself)
-  - OpenWrt Wi-Fi — SSH + hostapd deny ACL + deauthenticate
-    (full network exclusion, lateral traffic included)
-  - webhook — POST a JSON event to any HTTP endpoint, and let the far
-    end decide what a ban means (a Home Assistant automation switching
-    a smart plug off, a managed switch API, a ticket for a human, …)
+  partial failure keeps the successful defences. Every executor
+  speaks the same **Unit interface**: `check` (no arguments) reports
+  each unit it manages, and `ban` / `release` name the units to act
+  on (`--units`). What a unit is — a Pi-hole server, the gateway, a
+  Wi-Fi BSS — is the executor's own composition; the daemon does not
+  know it, and units succeed or fail independently. There is no
+  legacy `ban_cmd` / `release_cmd` pair and no compatibility with
+  old daemon/policy/state/interface versions: this is early
+  development for the author's own home, and breaking changes are
+  documented with their update procedure instead of migrated.
+  See `docs/integration.md` sections 4 and 7. Included executors:
   - Pi-hole v6 — REST API: the client (by MAC) is assigned to a
-    dedicated group carrying a deny-all regex, on every configured
-    instance, so its name resolution dies (DNS-layer only: direct-IP
-    traffic and outside DoH resolvers are not stopped)
-  - anything else that can be scripted the same way — e.g. moving a client
-    to a quarantine VLAN — is just another command pair.
+    dedicated group carrying a deny-all regex, per configured
+    instance (each server is one unit, so a one-sided success is
+    kept and repaired, not rolled back), so its name resolution
+    dies (DNS-layer only: direct-IP traffic and outside DoH
+    resolvers are not stopped)
+  - nft WAN drop on the gateway (one unit) via an SSH forced command
+  - Wi-Fi kick (hostapd deny + deauthenticate, one unit per BSS;
+    registered disabled until its bench work is done)
+  - anything else that can be scripted to the Unit interface —
+    e.g. moving a client to a quarantine VLAN — is just another
+    executor command.
 
 > **Status: experimental "utakata" project** — *utakata* (泡沫) is foam on
 > water: here today, gone tomorrow. Built for the author's own home,
@@ -189,10 +194,10 @@ Details and the staged procedure are in
 ## Layout
 
 - `activeban.py` — daemon + CLI + LLM verification loop (single file, stdlib only)
-- `deploy.sh` — idempotent installer (users, files, systemd units, executors, collector; log-only pair slot protected)
-- `fw.d/` — example enforcement commands (log / ASUS / OpenWrt
-  nftables / OpenWrt Wi-Fi / webhook / Pi-hole / templates), with a
-  stub-based test suite for the Pi-hole pair in `fw.d/pihole-tests/`
+- `deploy.sh` — idempotent installer (users, files, systemd units, executors, collector; never touches state, never edits policy on its own)
+- `fw.d/` — executor commands speaking the Unit interface
+  (`activeban-pihole`, `activeban-ip`), with a stub-based test suite
+  for the Pi-hole executor in `fw.d/pihole-tests/`
 - `examples/` — sample configuration files (`policy.example.json`,
   `nextcloud.example.json`, `llm.example.json`, `openai.key.example`,
   `pihole.example.conf`, `detector-prompt.example.txt`)
@@ -210,8 +215,11 @@ Details and the staged procedure are in
 1. Create users/groups: a system group `activeban`; a daemon user; `qllm` and
    `qdetect` system users, both in group `activeban`. Map them in `policy.json`
    (`role_users`).
-2. Install `activeban.py` to `/usr/local/sbin/`, the log-only command pair as
-   `/usr/local/sbin/activeban-ban` and `/usr/local/sbin/activeban-release`.
+2. Install `activeban.py` and the executors to `/usr/local/sbin/`
+   (`deploy.sh` does this). Keep every executor `enabled: false` in
+   policy until its own configuration is ready; a ban accepted with
+   no executor enabled is recorded as a command with enforcement
+   pending, not applied.
 3. Prepare the configuration in the repository root (real files are
    covered by `.gitignore` and cannot be committed by accident):
    - `policy.json`: copy `examples/policy.example.json` and edit
@@ -237,7 +245,7 @@ defines the detector CLI/JSON event format, the SSH forced-command bridge
 for a detector on another host, and the exact enforcement-command contract
 (argument order, idempotence, timeout, and exit status).
 
-Then swap the enforcement pair for your router/AP and let your detector call
+Then enable an executor for your router/AP in policy and let your detector call
 `activeban.py report <MAC> --ip <IP> --trigger <name> --reason <text>` as the
 `qdetect` user — or pipe an event as JSON:
 

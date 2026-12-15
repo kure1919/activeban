@@ -2,8 +2,9 @@
 """Unit tests for fw.d/activeban-ip (R07-R10), no real nft needed.
 
 The executor is loaded as a module and driven through an injected
-fake nft runner, so structure validation/rebuild, JSON element
-parsing, ban timeout refresh, and release verification are all
+fake nft runner, so the Unit IF contract (single "gateway" unit),
+structure validation/rebuild, JSON element parsing, ban timeout
+refresh, release verification, and the SSH forwarding mode are all
 exercised without touching a live ruleset. The nft JSON fixtures
 follow the documented libnftables-json shape (set elem val/expires,
 rule expr match/drop); the script itself is still unverified on
@@ -12,9 +13,11 @@ real hardware.
 import contextlib
 import copy
 import io
-import ipaddress
 import json
 import os
+import shlex
+import tempfile
+import types
 import unittest
 from importlib.machinery import SourceFileLoader
 from pathlib import Path
@@ -113,9 +116,14 @@ class IpExecutorTest(unittest.TestCase):
 
     def setUp(self):
         self.saved = {k: os.environ.get(k) for k in
-                      list(self.ENV) + ["ACTIVEBAN_DRY_RUN"]}
+                      list(self.ENV) + ["ACTIVEBAN_DRY_RUN",
+                                        "ACTIVEBAN_NFT_LOCAL",
+                                        "ACTIVEBAN_TARGET_CONF",
+                                        "SSH_ORIGINAL_COMMAND"]}
         os.environ.update(self.ENV)
-        os.environ.pop("ACTIVEBAN_DRY_RUN", None)
+        for k in ("ACTIVEBAN_DRY_RUN", "ACTIVEBAN_NFT_LOCAL",
+                  "ACTIVEBAN_TARGET_CONF", "SSH_ORIGINAL_COMMAND"):
+            os.environ.pop(k, None)
 
     def tearDown(self):
         for k, v in self.saved.items():
@@ -124,15 +132,36 @@ class IpExecutorTest(unittest.TestCase):
             else:
                 os.environ[k] = v
 
-    def run_local(self, op, addr=None, ttl=None, runner=None):
+    @staticmethod
+    def argv_for(op, addr=None, ttl=None, units=("gateway",),
+                 target_type="ip"):
+        if op == "check":
+            return ["check"]
+        argv = [op, target_type, addr]
+        if op == "ban":
+            argv.append(str(ttl))
+        return argv + ["--units", json.dumps(list(units))]
+
+    def run_local(self, op, addr=None, ttl=None, runner=None,
+                  units=("gateway",), target_type="ip"):
+        """Parse the Unit IF argv and run it locally on a fake nft."""
+        parsed = ip_exec.parse_argv(
+            self.argv_for(op, addr, ttl, units, target_type))
         nft = ip_exec.Nft(dry=False, runner=runner or FakeRunner())
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            code = ip_exec.local_main(
-                op, ipaddress.ip_address(addr) if addr else None, ttl,
-                nft=nft, now_fn=lambda: NOW)
+            code = ip_exec.local_main(parsed, nft=nft,
+                                      now_fn=lambda: NOW)
         payload = json.loads(buf.getvalue().strip().splitlines()[-1])
         return code, payload, nft
+
+    def run_main(self, argv):
+        """main() with stdout captured; returns (code, payload)."""
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = ip_exec.main(argv)
+        payload = json.loads(buf.getvalue().strip().splitlines()[-1])
+        return code, payload
 
 
 class TestParseArgvAndGuard(IpExecutorTest):
@@ -140,7 +169,8 @@ class TestParseArgvAndGuard(IpExecutorTest):
         for bad in ("fe80::1", "127.0.0.1", "224.0.0.1", "0.0.0.0",
                     "192.168.20.0/24", "junk"):
             with self.assertRaises(Exception, msg=bad):
-                ip_exec.parse_argv(["release", "ip", bad])
+                ip_exec.parse_argv(["release", "ip", bad, "--units",
+                                    '["gateway"]'])
 
     def test_guard_ban_only_release_ignores_config_change(self):
         # Target is outside the (changed) allowed CIDRs and now on
@@ -152,6 +182,11 @@ class TestParseArgvAndGuard(IpExecutorTest):
                                           runner=runner)
         self.assertEqual(code, 0)
         self.assertEqual(payload["status"], "ok")
+        self.assertEqual(payload["op"], "release")
+        self.assertEqual(payload["target_type"], "ip")
+        self.assertEqual(payload["target"], "192.168.20.50")
+        self.assertEqual(payload["results"],
+                         [{"unit": "gateway", "success": True}])
         self.assertTrue(any(a[:2] == ["delete", "element"]
                             for a, _ in runner.calls))
 
@@ -160,6 +195,9 @@ class TestParseArgvAndGuard(IpExecutorTest):
         code, payload, _ = self.run_local("ban", "192.168.99.5", 3600,
                                           runner=runner)
         self.assertEqual(code, 1)
+        self.assertEqual(payload["status"], "failed")
+        self.assertEqual(payload["results"],
+                         [{"unit": "gateway", "success": False}])
         self.assertEqual(runner.calls, [])  # no rebuild side effect
         code, _, _ = self.run_local("ban", "192.168.20.1", 3600,
                                     runner=FakeRunner())
@@ -285,6 +323,12 @@ class TestRebuild(IpExecutorTest):
                             after_rebuild_table=table_json())
         code, payload, _ = self.run_local("check", runner=runner)
         self.assertEqual(code, 0)
+        self.assertEqual(payload["status"], "ok")
+        self.assertEqual(payload["op"], "check")
+        self.assertEqual(payload["units"],
+                         [{"unit": "gateway", "success": True,
+                           "targets": []}])
+        self.assertNotIn("targets", payload)  # no legacy top level
         self.assertTrue(payload["rebuilt"])
         self.assertTrue(payload["recreated"])
         self.assertEqual(payload["rebuild_reasons"], ["table_missing"])
@@ -319,12 +363,15 @@ class TestRebuild(IpExecutorTest):
         self.assertIn("192.168.20.51", script)  # kept, no timeout
         self.assertIn("fd00::50 timeout 2000s", script)
 
-    def test_failed_rebuild_not_reported_as_rebuilt(self):
+    def test_failed_rebuild_check_unknown_not_rebuilt(self):
         runner = FakeRunner(table="", table_rc=1,
                             table_err="Error: No such file or directory",
                             script_rcs=[1])
         code, payload, _ = self.run_local("check", runner=runner)
-        self.assertEqual(code, 1)
+        self.assertEqual(code, 4)
+        self.assertEqual(payload["status"], "unknown")
+        self.assertEqual(payload["units"],
+                         [{"unit": "gateway", "success": False}])
         self.assertFalse(payload["rebuilt"])
         self.assertEqual(payload["rebuild_reasons"], ["table_missing"])
 
@@ -345,6 +392,8 @@ class TestRebuild(IpExecutorTest):
             code, payload, _ = self.run_local("check", runner=runner)
             self.assertEqual(code, 4)
             self.assertEqual(payload["status"], "unknown")
+            self.assertEqual(payload["units"],
+                             [{"unit": "gateway", "success": False}])
             self.assertNotIn("targets", payload)
             self.assertEqual(runner.scripts(), [])
 
@@ -356,6 +405,11 @@ class TestBan(IpExecutorTest):
         code, payload, _ = self.run_local("ban", "192.168.20.50", 3600,
                                           runner=runner)
         self.assertEqual(code, 0)
+        self.assertEqual(payload["status"], "ok")
+        self.assertEqual(payload["target_type"], "ip")
+        self.assertEqual(payload["target"], "192.168.20.50")
+        self.assertEqual(payload["results"],
+                         [{"unit": "gateway", "success": True}])
         self.assertEqual(payload["timeout_seconds"], 3900)
         scripts = runner.scripts()
         self.assertEqual(len(scripts), 1)
@@ -394,6 +448,8 @@ class TestRelease(IpExecutorTest):
                                           runner=runner)
         self.assertEqual(code, 1)
         self.assertEqual(payload["status"], "failed")
+        self.assertEqual(payload["results"],
+                         [{"unit": "gateway", "success": False}])
         self.assertIn("still present", payload["error"])
 
     def test_absent_element_is_idempotent_success(self):
@@ -402,14 +458,20 @@ class TestRelease(IpExecutorTest):
                                           runner=runner)
         self.assertEqual(code, 0)
         self.assertEqual(payload["status"], "ok")
+        self.assertEqual(payload["results"],
+                         [{"unit": "gateway", "success": True}])
 
-    def test_unreadable_verification_is_unknown(self):
+    def test_unreadable_verification_is_failed_not_success(self):
         runner = FakeRunner(sets={"banned4": (1, "", "Operation not "
                                               "permitted")})
         code, payload, _ = self.run_local("release", "192.168.20.50",
                                           runner=runner)
-        self.assertEqual(code, 4)
-        self.assertEqual(payload["status"], "unknown")
+        # ban/release have no unknown status in the Unit IF: an
+        # unverifiable release is a failed unit.
+        self.assertEqual(code, 1)
+        self.assertEqual(payload["status"], "failed")
+        self.assertEqual(payload["results"],
+                         [{"unit": "gateway", "success": False}])
 
 
 class TestCheck(IpExecutorTest):
@@ -419,12 +481,15 @@ class TestCheck(IpExecutorTest):
             "banned6": set_json("banned6", [("fd00:0::50", 600)])})
         code, payload, _ = self.run_local("check", runner=runner)
         self.assertEqual(code, 0)
+        self.assertEqual(payload["status"], "ok")
         self.assertFalse(payload["rebuilt"])
-        self.assertEqual(payload["targets"], [
-            {"type": "ip", "value": "192.168.20.50",
-             "expires_at": NOW + 3600},
-            {"type": "ip", "value": "fd00::50",
-             "expires_at": NOW + 300}])
+        self.assertNotIn("targets", payload)
+        self.assertEqual(payload["units"], [
+            {"unit": "gateway", "success": True, "targets": [
+                {"type": "ip", "value": "192.168.20.50",
+                 "expires_at": NOW + 3600},
+                {"type": "ip", "value": "fd00::50",
+                 "expires_at": NOW + 300}]}])
 
     def test_check_unknown_never_fakes_empty(self):
         runner = FakeRunner(sets={"banned4": set_json(
@@ -432,22 +497,27 @@ class TestCheck(IpExecutorTest):
         code, payload, _ = self.run_local("check", runner=runner)
         self.assertEqual(code, 4)
         self.assertEqual(payload["status"], "unknown")
+        self.assertEqual(payload["units"],
+                         [{"unit": "gateway", "success": False}])
         self.assertNotIn("targets", payload)
 
 
 class TestDryRun(IpExecutorTest):
     def run_dry(self, op, addr=None, ttl=None):
+        parsed = ip_exec.parse_argv(self.argv_for(op, addr, ttl))
         nft = ip_exec.Nft(dry=True)
         buf = io.StringIO()
         with contextlib.redirect_stdout(buf):
-            code = ip_exec.local_main(
-                op, ipaddress.ip_address(addr) if addr else None, ttl,
-                nft=nft, now_fn=lambda: NOW)
+            code = ip_exec.local_main(parsed, nft=nft,
+                                      now_fn=lambda: NOW)
         return code, json.loads(buf.getvalue().strip().splitlines()[-1])
 
     def test_dry_check_shows_structure_rebuild_and_reads(self):
         code, payload = self.run_dry("check")
         self.assertEqual(code, 0)
+        self.assertEqual(payload["units"],
+                         [{"unit": "gateway", "success": True,
+                           "targets": []}])
         self.assertTrue(payload["dry_run"])
         commands = "\n".join(payload["commands"])
         self.assertIn("nft -j list table inet activeban_wan", commands)
@@ -470,6 +540,306 @@ class TestDryRun(IpExecutorTest):
         commands = "\n".join(payload["commands"])
         self.assertIn("nft delete element inet activeban_wan banned4",
                       commands)
+
+
+class TestUnitIf(IpExecutorTest):
+    MAC = "aa:bb:cc:dd:ee:ff"
+
+    def test_old_form_without_units_is_rejected(self):
+        for argv in (["ban", "ip", "192.168.20.50", "3600"],
+                     ["release", "ip", "192.168.20.50"],
+                     ["ban", "ip", "192.168.20.50", "3600",
+                      '["gateway"]'],            # missing --units flag
+                     ["release", "ip", "192.168.20.50", "--units"],
+                     ["check", "--units", '["gateway"]'],
+                     ["frobnicate"]):
+            code, payload = self.run_main(argv)
+            self.assertEqual(code, 1, argv)
+            self.assertEqual(payload["status"], "failed", argv)
+        code, payload = self.run_main(["check", "extra"])
+        self.assertEqual(payload["units"],
+                         [{"unit": "gateway", "success": False}])
+
+    def test_malformed_units_fail_without_executing(self):
+        for raw in ("[]", "not json", '"gateway"', "{}", "[1]",
+                    '[""]', '["gateway", null]', '["gate\\u0001way"]',
+                    '["%s"]' % ("x" * 257)):
+            argv = ["ban", "ip", "192.168.20.50", "3600",
+                    "--units", raw]
+            code, payload = self.run_main(argv)
+            self.assertEqual(code, 1, raw)
+            self.assertEqual(payload["status"], "failed", raw)
+            self.assertEqual(payload["results"], [], raw)
+            with self.assertRaises(ip_exec.ArgError, msg=raw):
+                ip_exec.parse_argv(argv)
+
+    def test_duplicate_units_fail_and_report_distinct(self):
+        code, payload = self.run_main(
+            ["release", "ip", "192.168.20.50", "--units",
+             '["gateway", "bogus", "gateway"]'])
+        self.assertEqual(code, 1)
+        self.assertEqual(payload["status"], "failed")
+        self.assertEqual(payload["results"],
+                         [{"unit": "gateway", "success": False},
+                          {"unit": "bogus", "success": False}])
+
+    def test_bad_arguments_fail_with_units_reported_false(self):
+        cases = (
+            ["ban", "ip", "junk", "3600", "--units", '["gateway"]'],
+            ["ban", "ip", "192.168.20.50", "0", "--units",
+             '["gateway"]'],
+            ["ban", "ip", "192.168.20.50", "-5", "--units",
+             '["gateway"]'],
+            ["ban", "ip", "192.168.20.50", "3_600", "--units",
+             '["gateway"]'],
+            ["ban", "ip", "192.168.20.50", "604801", "--units",
+             '["gateway"]'],
+            ["ban", "host", "example", "3600", "--units",
+             '["gateway", "bogus"]'],
+        )
+        for argv in cases:
+            code, payload = self.run_main(argv)
+            self.assertEqual(code, 1, argv)
+            self.assertEqual(payload["status"], "failed", argv)
+            self.assertTrue(payload["results"], argv)
+            self.assertTrue(all(not r["success"]
+                                for r in payload["results"]), argv)
+
+    def test_unknown_unit_only_touches_nothing(self):
+        for op, ttl in (("ban", 3600), ("release", None)):
+            runner = FakeRunner()
+            code, payload, _ = self.run_local(
+                op, "192.168.20.50", ttl, runner=runner,
+                units=["bogus", "also-bogus"])
+            self.assertEqual(code, 1, op)
+            self.assertEqual(payload["status"], "failed", op)
+            self.assertEqual(payload["results"],
+                             [{"unit": "bogus", "success": False},
+                              {"unit": "also-bogus",
+                               "success": False}], op)
+            self.assertEqual(runner.calls, [], op)
+
+    def test_unknown_unit_alongside_gateway_is_partial(self):
+        runner = FakeRunner()
+        code, payload, _ = self.run_local(
+            "ban", "192.168.20.50", 3600, runner=runner,
+            units=["bogus", "gateway"])
+        self.assertEqual(code, 1)
+        self.assertEqual(payload["status"], "partial")
+        self.assertEqual(payload["results"],
+                         [{"unit": "bogus", "success": False},
+                          {"unit": "gateway", "success": True}])
+        self.assertTrue(runner.scripts())  # gateway really executed
+        runner = FakeRunner()
+        code, payload, _ = self.run_local(
+            "release", "192.168.20.50", runner=runner,
+            units=["gateway", "bogus"])
+        self.assertEqual(code, 1)
+        self.assertEqual(payload["status"], "partial")
+        self.assertEqual(payload["results"],
+                         [{"unit": "gateway", "success": True},
+                          {"unit": "bogus", "success": False}])
+        self.assertTrue(any(a[:2] == ["delete", "element"]
+                            for a, _ in runner.calls))
+
+    def test_gateway_failure_with_unknown_unit_is_failed(self):
+        # Guard rejects the ban: gateway false + unknown false is
+        # failed, not partial, and nft is never touched.
+        runner = FakeRunner()
+        code, payload, _ = self.run_local(
+            "ban", "192.168.99.5", 3600, runner=runner,
+            units=["gateway", "bogus"])
+        self.assertEqual(code, 1)
+        self.assertEqual(payload["status"], "failed")
+        self.assertEqual(payload["results"],
+                         [{"unit": "gateway", "success": False},
+                          {"unit": "bogus", "success": False}])
+        self.assertEqual(runner.calls, [])
+
+    def test_mac_target_is_not_applicable(self):
+        for op, ttl in (("ban", 3600), ("release", None)):
+            runner = FakeRunner()
+            code, payload, _ = self.run_local(
+                op, self.MAC, ttl, runner=runner, target_type="mac")
+            self.assertEqual(code, 3, op)
+            self.assertEqual(payload["status"], "not_applicable", op)
+            self.assertEqual(payload["op"], op)
+            self.assertEqual(payload["target_type"], "mac")
+            self.assertEqual(payload["target"], self.MAC)
+            self.assertEqual(payload["results"],
+                             [{"unit": "gateway", "success": False}], op)
+            self.assertEqual(runner.calls, [], op)
+
+    def test_mac_answered_without_gateway_or_ssh(self):
+        # SSH mode (no ACTIVEBAN_NFT_LOCAL, no readable target conf):
+        # mac and unknown-only requests are decided locally.
+        os.environ["ACTIVEBAN_TARGET_CONF"] = "/nonexistent/fw.conf"
+        code, payload = self.run_main(
+            ["ban", "mac", self.MAC, "3600", "--units", '["gateway"]'])
+        self.assertEqual(code, 3)
+        self.assertEqual(payload["status"], "not_applicable")
+        code, payload = self.run_main(
+            ["release", "ip", "192.168.20.50", "--units", '["bogus"]'])
+        self.assertEqual(code, 1)
+        self.assertEqual(payload["status"], "failed")
+        self.assertEqual(payload["results"],
+                         [{"unit": "bogus", "success": False}])
+
+    def test_missing_wan_iface_check_unknown_ban_failed(self):
+        os.environ.pop("ACTIVEBAN_WAN_IFACE")
+        runner = FakeRunner()
+        code, payload, _ = self.run_local("check", runner=runner)
+        self.assertEqual(code, 4)
+        self.assertEqual(payload["status"], "unknown")
+        self.assertEqual(payload["units"],
+                         [{"unit": "gateway", "success": False}])
+        code, payload, _ = self.run_local("ban", "192.168.20.50",
+                                          3600, runner=runner)
+        self.assertEqual(code, 1)
+        self.assertEqual(payload["status"], "failed")
+        self.assertEqual(payload["results"],
+                         [{"unit": "gateway", "success": False}])
+        self.assertEqual(runner.calls, [])
+
+
+class TestSshMode(IpExecutorTest):
+    def setUp(self):
+        super().setUp()
+        self.tmp = tempfile.TemporaryDirectory()
+        conf = os.path.join(self.tmp.name, "fw-target.conf")
+        with open(conf, "w", encoding="utf-8") as f:
+            f.write("NFT_HOST=gateway.example\nNFT_USER=activeban\n"
+                    "NFT_KEY=/keys/nft\n")
+        os.environ["ACTIVEBAN_TARGET_CONF"] = conf
+        self.ssh_calls = []
+
+    def tearDown(self):
+        self.tmp.cleanup()
+        super().tearDown()
+
+    def fake_run(self, returncode=0, stdout="", stderr=""):
+        def run(args, **kw):
+            self.ssh_calls.append((list(args), kw))
+            return types.SimpleNamespace(returncode=returncode,
+                                         stdout=stdout, stderr=stderr)
+        return run
+
+    def run_ssh(self, argv, run):
+        parsed = ip_exec.parse_argv(argv)
+        buf, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(buf), \
+                contextlib.redirect_stderr(err):
+            code = ip_exec.ssh_main(argv, parsed, run=run)
+        lines = [ln for ln in buf.getvalue().splitlines() if ln.strip()]
+        return code, json.loads(lines[-1])
+
+    def test_forwards_argv_verbatim_including_units(self):
+        # A hostile unknown unit id must arrive as data, not shell.
+        units = ["gateway", "x; rm -rf / $(id) 'quoted'"]
+        argv = ["ban", "ip", "192.168.20.50", "3600", "--units",
+                json.dumps(units)]
+        verdict = {"status": "partial", "op": "ban",
+                   "target_type": "ip", "target": "192.168.20.50",
+                   "results": [{"unit": "gateway", "success": True},
+                               {"unit": units[1], "success": False}]}
+        code, payload = self.run_ssh(
+            argv, self.fake_run(1, json.dumps(verdict) + "\n"))
+        self.assertEqual(code, 1)
+        self.assertEqual(payload, verdict)
+        args, _kw = self.ssh_calls[0]
+        self.assertIn("activeban@gateway.example", args)
+        self.assertNotIn("--", args)
+        # SSH_ORIGINAL_COMMAND on the gateway is args[-1]; splitting
+        # it must recover the exact argv, --units included.
+        self.assertEqual(shlex.split(args[-1]), argv)
+
+    def test_check_forwarded_and_verdict_passed_through(self):
+        verdict = {"status": "ok", "op": "check", "units": [
+            {"unit": "gateway", "success": True, "targets": [
+                {"type": "ip", "value": "192.168.20.50",
+                 "expires_at": NOW + 3600}]}]}
+        code, payload = self.run_ssh(
+            ["check"], self.fake_run(0, json.dumps(verdict) + "\n"))
+        self.assertEqual(code, 0)
+        self.assertEqual(payload, verdict)
+        self.assertEqual(shlex.split(self.ssh_calls[0][0][-1]),
+                         ["check"])
+
+    def test_transport_failure_is_unit_if_shaped(self):
+        argv = ["ban", "ip", "192.168.20.50", "3600", "--units",
+                '["gateway", "bogus"]']
+        code, payload = self.run_ssh(
+            argv, self.fake_run(255, "", "Permission denied"))
+        self.assertEqual(code, 1)
+        self.assertEqual(payload["status"], "failed")
+        self.assertEqual(payload["results"],
+                         [{"unit": "gateway", "success": False},
+                          {"unit": "bogus", "success": False}])
+        code, payload = self.run_ssh(
+            ["check"], self.fake_run(255, "", "Permission denied"))
+        self.assertEqual(code, 4)
+        self.assertEqual(payload["status"], "unknown")
+        self.assertEqual(payload["units"],
+                         [{"unit": "gateway", "success": False}])
+
+    def test_ssh_exception_and_missing_conf(self):
+        def boom(args, **kw):
+            raise OSError("no ssh binary")
+        code, payload = self.run_ssh(["check"], boom)
+        self.assertEqual(code, 4)
+        self.assertEqual(payload["status"], "unknown")
+        os.environ["ACTIVEBAN_TARGET_CONF"] = "/nonexistent/fw.conf"
+        code, payload = self.run_ssh(
+            ["release", "ip", "192.168.20.50", "--units",
+             '["gateway"]'], self.fake_run())
+        self.assertEqual(code, 1)
+        self.assertEqual(payload["status"], "failed")
+        self.assertEqual(payload["results"],
+                         [{"unit": "gateway", "success": False}])
+        self.assertEqual(self.ssh_calls, [])  # never attempted
+
+    def test_unusable_gateway_verdict_is_not_passed_on(self):
+        argv = ["ban", "ip", "192.168.20.50", "3600", "--units",
+                '["gateway"]']
+        for stdout in ("", "garbage\n",
+                       # old pre-Unit-IF shape must not pass
+                       '{"status": "ok", "op": "ban", '
+                       '"target": "192.168.20.50"}\n',
+                       # status/results inconsistency
+                       '{"status": "ok", "op": "ban", '
+                       '"target_type": "ip", '
+                       '"target": "192.168.20.50", "results": '
+                       '[{"unit": "gateway", "success": false}]}\n'):
+            code, payload = self.run_ssh(argv,
+                                         self.fake_run(0, stdout))
+            self.assertEqual(code, 1, stdout)
+            self.assertEqual(payload["status"], "failed", stdout)
+            self.assertEqual(payload["results"],
+                             [{"unit": "gateway", "success": False}],
+                             stdout)
+
+    def test_ssh_original_command_new_form_only(self):
+        os.environ["ACTIVEBAN_DRY_RUN"] = "1"
+        argv = ["ban", "ip", "192.168.20.50", "3600", "--units",
+                '["gateway"]']
+        os.environ["SSH_ORIGINAL_COMMAND"] = " ".join(
+            shlex.quote(a) for a in argv)
+        code, payload = self.run_main([])
+        self.assertEqual(code, 0)
+        self.assertEqual(payload["status"], "ok")
+        self.assertEqual(payload["results"],
+                         [{"unit": "gateway", "success": True}])
+        self.assertTrue(payload["dry_run"])
+        # Old form and unparseable commands are refused, not run.
+        os.environ["SSH_ORIGINAL_COMMAND"] = \
+            "ban ip 192.168.20.50 3600"
+        code, payload = self.run_main([])
+        self.assertEqual(code, 1)
+        self.assertEqual(payload["status"], "failed")
+        os.environ["SSH_ORIGINAL_COMMAND"] = "'unbalanced"
+        code, payload = self.run_main([])
+        self.assertEqual(code, 1)
+        self.assertEqual(payload["status"], "failed")
 
 
 if __name__ == "__main__":

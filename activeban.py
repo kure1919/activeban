@@ -13,12 +13,12 @@
   - TTL 満了は daemon が自動解除する（クールダウンは付かない）
 
 執行は独立 executor 方式: 命令 bans[MAC][executor_id] が正本で、
-登録 executor スクリプト（ban|release|check 共通契約）への物理執行は
-単一の Reconcile スレッドだけが行い、desired/actual を照合する。
-IPC（命令受付）と Tick（同定更新・TTL・合流・許可喪失整理）は
-executor を直接実行せず、保存成功後に Reconcile を起こすだけである。
-方式間の一部失敗では成功した防御を維持する（全体ロールバックは無い）。
-旧 ban_cmd/release_cmd のみの policy は legacy executor として互換動作する。
+登録 executor スクリプト（Unit 共通契約）への物理執行は executor 別
+Reconcile スレッドだけが行い、desired/observed/applied を Unit 単位で
+照合する。IPC（命令受付）と Tick（同定更新・TTL・合流・許可喪失整理）
+は executor を直接実行せず、保存成功後に Reconcile を起こすだけである。
+一部失敗では成功した防御を維持する（全体ロールバックは無い）。
+旧 IF・旧 state・旧設定との互換性は持たない。
 
 evidence は検知器が観測した事実を格納する不透明な JSON で、本体は
 その内部構造を解釈しない。LLM の共通判断規則は検知器非依存とし、
@@ -30,6 +30,7 @@ import argparse
 import copy
 import ipaddress
 import grp
+import hashlib
 import json
 import os
 import pwd
@@ -110,6 +111,14 @@ MESSAGES = {
                              "完了していません（{status}）。再試行を続けます。"),
         "recovered_executor": ("[activeban] executor {executor} の物理適用が"
                                "回復しました。"),
+        "correlation_alert": ("[activeban] 複数センサーの相関が成立しましたが、"
+                              "人間の判断を優先して執行していません: {label} "
+                              "detectors={detectors} 抑制理由={suppression}。"
+                              "再判断をお願いします。"),
+        "correlation_keep": ("[activeban] 複数センサーの相関が成立したため、"
+                             "LLM 自動解除を抑止します: {label} "
+                             "detectors={detectors}。人間解除と TTL 満了は"
+                             "従来どおり有効です。"),
     },
     "en": {
         "spool_flush": "[activeban] {count} queued notification(s)\n",
@@ -148,6 +157,15 @@ MESSAGES = {
                              "Retrying."),
         "recovered_executor": ("[activeban] Executor {executor} has "
                                "recovered and applied its commands."),
+        "correlation_alert": ("[activeban] Multi-sensor correlation "
+                              "detected but not enforced, human judgement "
+                              "takes priority: {label} "
+                              "detectors={detectors} "
+                              "suppression={suppression}. Please review."),
+        "correlation_keep": ("[activeban] Multi-sensor correlation "
+                             "detected; automatic LLM release is "
+                             "suppressed: {label} detectors={detectors}. "
+                             "Human release and TTL expiry still apply."),
     },
 }
 
@@ -290,28 +308,27 @@ class Talker:
             self._flush_locked()
 
 
-# ---------------- executor 登録表と共通操作契約 ----------------
+# ---------------- executor 登録表と Unit 共通契約 ----------------
 #
-# 独立 executor 方式（設計シート追補1〜3）:
-#   - 執行命令 bans[MAC][executor_id] が正本。外部執行に先立ち永続化し、
-#     保存に失敗したら外部執行せず旧確定状態を保持する（D01）。
-#   - executor スクリプトの共通契約:
-#       <command> ban|release <ip|mac> <target> [ttl_seconds]
-#       <command> check
-#     終了コード: 0=成功 / 3=非適用 / 4=確認不能 / その他=失敗。
-#     stdout の最終行に機械可読 JSON を出す（check は targets を含む）。
-#     ban/release は冪等。確認不能を成功としない。
-#   - 旧 ban_cmd/release_cmd のみの policy は、互換のため単一の
-#     legacy executor（既定 id "pihole"）として合成する。legacy は
-#     check を持たないため実状態は確認不能として扱い、applied
-#     キャッシュとの差分で冪等操作だけを行う。
+# 全 executor は Unit 方式に統一する（方式選択キーは無い）:
+#   - Unit は独立して執行・観測・解除できる最小単位。構成の正本は
+#     executor で、daemon は Unit ID（不透明文字列）だけを知る。
+#   - <command> check
+#       管理すべき全 Unit の観測を返す。観測不能 Unit は
+#       success:false で明示し、空集合に偽装しない。
+#   - <command> ban <mac|ip> <target> <ttl> --units '["<unit>",...]'
+#   - <command> release <mac|ip> <target> --units '["<unit>",...]'
+#       指定 Unit のみに作用する。未知 Unit はその Unit だけ false。
+#   - 最終 stdout 行に JSON。終了コード 0=ok / 1=partial|failed /
+#     3=not_applicable（対象種別非対応、コマンド全体）/ 4=unknown。
+#   - 執行命令 bans[MAC][executor_id] が正本。外部執行に先立ち
+#     永続化し、保存に失敗したら外部執行せず旧確定状態を保持する。
 
 EXEC_OK = 0
 EXEC_NOT_APPLICABLE = 3
 EXEC_UNKNOWN = 4
 
 EXECUTOR_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
-_DEFAULT_TARGET_TYPE = {"nft-wan": "ip"}
 
 
 def _norm_mac_list(values, what):
@@ -329,26 +346,30 @@ def _norm_mac_list(values, what):
     return out
 
 
+def _valid_timeout(value, what):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) \
+            or value != value or value in (float("inf"), float("-inf")) \
+            or value <= 0:
+        raise ValueError("%s must be a positive finite number" % what)
+    return float(value)
+
+
 def validate_executors(policy):
     """policy の executors 登録表を検証して正規化する。
 
     不正な設定の部分採用や暗黙の全許可へのフォールバックはしない
     （D10）。ただし target_all の既定は暗黙の全許可（true）である
     （2026-12-09 本人判断: 設定ミスで過激に動いて気づいてもらう）。
-    executors が無い旧 policy は ban_cmd/release_cmd から legacy
-    executor を1つ合成する（移行互換）。
+    executors は必須。timeout は個別＞共通＞20秒、上限なし。
     """
+    for key in ("ban_cmd", "release_cmd", "legacy_executor"):
+        if key in policy:
+            raise ValueError("policy key %s is no longer supported"
+                             % key)
+    common_timeout = _valid_timeout(
+        policy.get("executor_timeout_seconds", 20),
+        "executor_timeout_seconds")
     raw = policy.get("executors")
-    if raw is None:
-        if policy.get("ban_cmd") and policy.get("release_cmd"):
-            eid = policy.get("legacy_executor", "pihole")
-            if not EXECUTOR_ID_RE.match(str(eid)):
-                raise ValueError("bad legacy_executor id: %r" % (eid,))
-            return {eid: {"enabled": True, "command": None, "legacy": True,
-                          "target_all": True, "include": [], "exclude": [],
-                          "target_type": "mac"}}
-        raise ValueError("policy has neither executors nor "
-                         "ban_cmd/release_cmd")
     if not isinstance(raw, dict) or not raw:
         raise ValueError("executors must be a non-empty object")
     registry = {}
@@ -358,7 +379,8 @@ def validate_executors(policy):
         if not isinstance(cfg, dict):
             raise ValueError("executors.%s must be an object" % eid)
         unknown = set(cfg) - {"enabled", "command", "target_all",
-                              "include", "exclude", "target_type"}
+                              "include", "exclude", "target_type",
+                              "timeout_seconds"}
         if unknown:
             raise ValueError("executors.%s has unknown keys: %s"
                              % (eid, sorted(unknown)))
@@ -377,158 +399,248 @@ def validate_executors(policy):
                                     or not command.startswith("/")):
             raise ValueError("executors.%s.command must be an absolute "
                              "path" % eid)
-        target_type = cfg.get(
-            "target_type", _DEFAULT_TARGET_TYPE.get(eid, "mac"))
+        target_type = cfg.get("target_type", "mac")
         if target_type not in ("mac", "ip"):
             raise ValueError("executors.%s.target_type must be mac|ip"
                              % eid)
+        timeout = common_timeout
+        if "timeout_seconds" in cfg:
+            timeout = _valid_timeout(
+                cfg["timeout_seconds"],
+                "executors.%s.timeout_seconds" % eid)
         registry[eid] = {
-            "enabled": enabled, "command": command, "legacy": False,
+            "enabled": enabled, "command": command,
             "target_all": target_all,
             "include": _norm_mac_list(cfg.get("include"),
                                       "executors.%s.include" % eid),
             "exclude": _norm_mac_list(cfg.get("exclude"),
                                       "executors.%s.exclude" % eid),
-            "target_type": target_type}
+            "target_type": target_type,
+            "timeout_seconds": timeout}
     return registry
 
 
+def _valid_unit_id(unit):
+    return isinstance(unit, str) and 0 < len(unit) <= 256 and \
+        all(ord(c) >= 0x20 and ord(c) != 0x7f for c in unit)
+
+
 class ExecutorRunner:
-    """登録 executor スクリプトを argv 実行する（shell 展開なし）。"""
+    """登録 executor スクリプトを argv 実行する（shell 展開なし）。
+
+    応答は厳密に検証する（R80）: BAN/RELEASE は構造が完全に正しい
+    応答だけ信頼し、違反時は全 Unit false（成功記録は将来の解除
+    権限を作るため）。CHECK は健全な Unit の観測を活かすが、全体
+    unknown を ok へ格上げしない（F29）。
+    """
 
     def __init__(self, log, policy, registry):
         self.log = log
         self.policy = policy
         self.registry = registry
-        self.timeout = float(policy.get("executor_timeout_seconds", 20))
+        self.timeout = max(
+            (c["timeout_seconds"] for c in registry.values()),
+            default=20.0)
 
-    def _run(self, argv, timeout):
+    def _timeout_for(self, executor_id, timeout, command_override):
+        if timeout is not None:
+            return timeout
+        cfg = self.registry.get(executor_id) or {}
+        return cfg.get("timeout_seconds", self.timeout)
+
+    def _run_raw(self, argv, timeout):
+        """{rc, payload, error}。timeout/例外は rc=None、プロセス
+        グループごと終了させる。payload は最終非空行の JSON dict
+        のみ採用し、それ以外は None。"""
         try:
-            r = subprocess.run(argv, capture_output=True, text=True,
-                               timeout=max(1.0, timeout))
+            proc = subprocess.Popen(
+                argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                text=True, start_new_session=True)
         except Exception as e:
             self.log.write("executor_exec_error", argv=argv,
                            error=str(e)[:200])
-            return {"status": "failed", "error": str(e)[:200]}
-        payload = {}
-        for line in reversed(r.stdout.strip().splitlines()):
-            try:
-                payload = json.loads(line)
-                break
-            except ValueError:
-                continue
-        self.log.write("executor_exec", argv=argv, rc=r.returncode,
-                       stderr=r.stderr.strip()[:200])
-        if r.returncode == EXEC_OK:
-            return {"status": "ok", "payload": payload}
-        if r.returncode == EXEC_NOT_APPLICABLE:
-            return {"status": "not_applicable", "payload": payload}
-        if r.returncode == EXEC_UNKNOWN:
-            return {"status": "unknown", "payload": payload}
-        err = payload.get("error") if isinstance(payload, dict) else None
-        return {"status": "failed", "rc": r.returncode,
-                "error": str(err or r.stderr.strip())[:200]}
-
-    def _legacy(self, op, target, ttl, ip_hint, timeout):
-        # 旧契約: ban(mac, ip, ttl) / release(mac, ip)。check は無い。
-        if op == "check":
-            return {"status": "unknown",
-                    "error": "legacy executor has no check"}
-        cmd = self.policy["ban_cmd" if op == "ban" else "release_cmd"]
-        args = [target, ip_hint or ""]
-        if op == "ban":
-            args.append(str(int(ttl)))
+            return {"rc": None, "payload": None, "error": str(e)[:200]}
         try:
-            r = subprocess.run([cmd] + args, capture_output=True,
-                               text=True, timeout=max(1.0, timeout))
+            out, err = proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError, OSError):
+                proc.kill()
+            out, err = proc.communicate()
+            self.log.write("executor_exec_timeout", argv=argv,
+                           timeout=timeout)
+            return {"rc": None, "payload": None,
+                    "error": "executor timeout after %ss" % timeout}
         except Exception as e:
-            self.log.write("executor_exec_error", argv=[cmd] + args,
+            self.log.write("executor_exec_error", argv=argv,
                            error=str(e)[:200])
-            return {"status": "failed", "error": str(e)[:200]}
-        self.log.write("executor_exec", argv=[cmd] + args,
-                       rc=r.returncode, stderr=r.stderr.strip()[:200])
-        if r.returncode == 0:
-            return {"status": "ok", "payload": {}}
-        return {"status": "failed", "rc": r.returncode,
-                "error": r.stderr.strip()[:200]}
+            return {"rc": None, "payload": None, "error": str(e)[:200]}
+        payload = None
+        for line in reversed(out.strip().splitlines()):
+            if not line.strip():
+                continue
+            try:
+                parsed = json.loads(line)
+            except ValueError:
+                break
+            if isinstance(parsed, dict):
+                payload = parsed
+            break
+        self.log.write("executor_exec", argv=argv, rc=proc.returncode,
+                       stderr=err.strip()[:200])
+        return {"rc": proc.returncode, "payload": payload,
+                "error": err.strip()[:200]}
 
-    def operate(self, executor_id, op, target_type, target, ttl=None,
-                ip_hint=None, timeout=None, command_override=None):
+    @staticmethod
+    def _norm_target(target_type, target):
+        if target_type == "mac":
+            return norm_mac(str(target or ""))
+        return _norm_ip(str(target or ""))
+
+    def operate(self, executor_id, op, target_type, target, units,
+                ttl=None, timeout=None, command_override=None):
+        """指定 Unit へ ban/release。戻り値は
+        {status, results: {unit: bool}, error}。"""
         cfg = self.registry.get(executor_id) or {}
-        timeout = self.timeout if timeout is None else timeout
-        if cfg.get("legacy"):
-            return self._legacy(op, target, ttl, ip_hint, timeout)
         command = command_override or cfg.get("command")
+        units = list(units)
+        failed_all = {u: False for u in units}
         if not command:
-            return {"status": "failed",
+            return {"status": "failed", "results": failed_all,
                     "error": "no command for executor %s" % executor_id}
+        if not units or len(set(units)) != len(units) or \
+                not all(_valid_unit_id(u) for u in units):
+            return {"status": "failed", "results": failed_all,
+                    "error": "bad units"}
         argv = [command, op, target_type, target]
         if op == "ban":
             argv.append(str(int(ttl)))
-        return self._run(argv, timeout)
+        argv += ["--units", json.dumps(units)]
+        raw = self._run_raw(argv, self._timeout_for(
+            executor_id, timeout, command_override))
+        payload, rc = raw["payload"], raw["rc"]
+        want_target = self._norm_target(target_type, target)
+        echo_ok = isinstance(payload, dict) \
+            and payload.get("op") == op \
+            and payload.get("target_type") == target_type \
+            and self._norm_target(target_type,
+                                  payload.get("target")) == want_target
+        if rc == EXEC_NOT_APPLICABLE:
+            if echo_ok and payload.get("status") == "not_applicable":
+                return {"status": "not_applicable",
+                        "results": failed_all,
+                        "error": raw["error"]}
+            return {"status": "failed", "results": failed_all,
+                    "error": "malformed not_applicable response"}
+        if rc not in (EXEC_OK, 1) or not echo_ok:
+            return {"status": "failed", "results": failed_all,
+                    "error": raw["error"] or "malformed response"}
+        results_raw = payload.get("results")
+        if not isinstance(results_raw, list):
+            return {"status": "failed", "results": failed_all,
+                    "error": "malformed results"}
+        results = {}
+        for item in results_raw:
+            if not isinstance(item, dict) \
+                    or item.get("unit") not in failed_all \
+                    or item.get("unit") in results \
+                    or type(item.get("success")) is not bool:
+                return {"status": "failed", "results": failed_all,
+                        "error": "malformed results"}
+            results[item["unit"]] = item["success"]
+        for u in units:
+            results.setdefault(u, False)
+        derived = "ok" if all(results.values()) else \
+            "partial" if any(results.values()) else "failed"
+        declared = payload.get("status")
+        if declared != derived or (rc == EXEC_OK) != (derived == "ok"):
+            return {"status": "failed", "results": failed_all,
+                    "error": "rc/status mismatch"}
+        return {"status": derived, "results": results,
+                "error": raw["error"]}
 
     def check(self, executor_id, timeout=None, command_override=None):
+        """全管理 Unit の観測。戻り値は {status, units, error}。
+        units[unit] = {success, targets: {(type, value): target}}。
+        失敗 Unit の targets は None（空集合と区別する）。"""
         cfg = self.registry.get(executor_id) or {}
-        timeout = self.timeout if timeout is None else timeout
-        if cfg.get("legacy"):
-            return {"status": "unknown",
-                    "error": "legacy executor has no check"}
         command = command_override or cfg.get("command")
         if not command:
-            return {"status": "failed",
+            return {"status": "failed", "units": {},
                     "error": "no command for executor %s" % executor_id}
-        res = self._run([command, "check"], timeout)
-        if res["status"] != "ok":
-            return res
-        # R24: 終了コード0でも応答形式が不正なら空集合として採用
-        # しない。check 失敗・部分応答を空集合に変換しない契約を
-        # 守るため、成功応答は最低限の形式を検証し、不正なら
-        # 確認不能（unknown）として扱う。
-        def _parse(items):
-            """検証済み対象列。形式不正なら None。"""
-            if not isinstance(items, list):
-                return None
-            out = []
-            for t in items:
-                if not isinstance(t, dict) \
-                        or t.get("type") not in ("ip", "mac"):
-                    return None
-                value = t.get("value")
-                if t["type"] == "mac":
-                    value = norm_mac(str(value or ""))
-                    if not value:
-                        return None
-                else:
-                    value = _norm_ip(str(value or ""))
-                    if not value:
-                        return None
-                expires = t.get("expires_at")
-                if expires is not None and not isinstance(
-                        expires, (int, float)):
-                    return None
-                out.append({"type": t["type"], "value": value,
-                            "expires_at": expires})
-            return out
-
-        payload = res.get("payload")
+        raw = self._run_raw([command, "check"], self._timeout_for(
+            executor_id, timeout, command_override))
+        payload, rc = raw["payload"], raw["rc"]
         if not isinstance(payload, dict) \
-                or payload.get("status") != "ok" \
-                or "targets" not in payload:
+                or payload.get("op") != "check" \
+                or (rc, payload.get("status")) not in \
+                ((EXEC_OK, "ok"), (EXEC_UNKNOWN, "unknown")) \
+                or not isinstance(payload.get("units"), list):
             self.log.write("executor_check_malformed",
                            executor=executor_id,
-                           error="missing status/targets")
-            return {"status": "unknown",
-                    "error": "malformed check response"}
-        targets = _parse(payload.get("targets"))
-        partial = _parse(payload.get("partial_targets", []))
-        if targets is None or partial is None:
-            self.log.write("executor_check_malformed",
-                           executor=executor_id,
-                           error="invalid target entry")
-            return {"status": "unknown",
-                    "error": "malformed check response"}
-        return {"status": "ok", "targets": targets,
-                "partial_targets": partial}
+                           error="bad rc/status/units")
+            # 観測不能（unknown）と executor 自体の失敗（failed）は
+            # 区別する。どちらも空集合にはしない。
+            failed = rc == 1 or (isinstance(payload, dict)
+                                 and payload.get("status")
+                                 in ("failed", "partial"))
+            return {"status": "failed" if failed else "unknown",
+                    "units": {},
+                    "error": raw["error"] or "malformed check response"}
+        units = {}
+        malformed = False
+        for item in payload["units"]:
+            if not isinstance(item, dict) \
+                    or not _valid_unit_id(item.get("unit")) \
+                    or type(item.get("success")) is not bool:
+                malformed = True
+                continue
+            unit = item["unit"]
+            if unit in units:
+                units[unit] = {"success": False, "targets": None}
+                malformed = True
+                continue
+            if not item["success"]:
+                units[unit] = {"success": False, "targets": None}
+                continue
+            targets = {}
+            ok = isinstance(item.get("targets"), list)
+            if ok:
+                for t in item["targets"]:
+                    if not isinstance(t, dict) \
+                            or t.get("type") not in ("mac", "ip"):
+                        ok = False
+                        break
+                    value = self._norm_target(t["type"],
+                                              t.get("value"))
+                    expires = t.get("expires_at")
+                    effective = t.get("effective", True)
+                    if not value or type(effective) is not bool or \
+                            (expires is not None and (
+                                isinstance(expires, bool)
+                                or not isinstance(expires, (int, float))
+                                or expires != expires
+                                or expires in (float("inf"),
+                                               float("-inf")))):
+                        ok = False
+                        break
+                    targets[(t["type"], value)] = {
+                        "type": t["type"], "value": value,
+                        "expires_at": expires,
+                        "effective": effective}
+            if not ok:
+                units[unit] = {"success": False, "targets": None}
+                malformed = True
+            else:
+                units[unit] = {"success": True, "targets": targets}
+        status = payload["status"]
+        if malformed or not units or \
+                any(not u["success"] for u in units.values()):
+            # 個別観測は活かすが全体は unknown のまま（F29/F34）。
+            status = "unknown"
+        return {"status": status, "units": units,
+                "error": raw["error"]}
 
 
 # ---------------- 読み取りコレクタ（同定・保護集合） ----------------
@@ -604,7 +716,7 @@ class Collector:
 
     def snapshot(self):
         """{fresh, stale, mac_ips, mac_ips_all, fetched_at, configured,
-        fresh_enough, protection_ready, sources} を返す。
+        protection_ready, sources} を返す。
 
         fresh: 現在有効な観測で resolver が勝者と判定した ip->MAC
         （大文字）。stale: STALE 観測のみの ip->MAC（保護集合用）。
@@ -728,8 +840,6 @@ class Collector:
                 "valid_until": min(deadlines) if deadlines else None,
                 "configured": self.configured,
                 "sources": sources,
-                # fresh_enough は互換名。意味は保護集合の完全性（R03）。
-                "fresh_enough": required_ok,
                 "protection_ready": required_ok}
 
     def ip_allowed(self, ip):
@@ -741,7 +851,7 @@ class Collector:
 
 # ---------------- 状態と権限判定 ----------------
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 
 class CommitUnknownError(OSError):
@@ -752,59 +862,75 @@ class CommitUnknownError(OSError):
 def _empty_state():
     return {"schema": SCHEMA_VERSION, "bans": {}, "provisional": {},
             "applied": {}, "cooldowns": {}, "holds": {}, "history": {},
-            "seq": 0, "human_seq": {}}
+            "seq": 0, "human_seq": {},
+            "observations": {}, "observation_incomplete": {},
+            "correlation_alerts": {}, "report_ids": {}}
 
 
-def migrate_state(data, legacy_executor):
-    """旧形式 bans[MAC]=rec を bans[MAC][executor]=rec へ移行する。
-
-    origin・絶対期限・req・reason・evidence・verified 等はそのまま
-    保持し、期限のリセットや全 executor への複製はしない（C08）。
-    戻り値は (新データ, 移行したか)。
-    """
+def validate_state(data):
+    """現行 schema の state だけを受理する。旧形式・欠落・型不正は
+    起動失敗（移行・自動補完はしない）。解除責任記録（applied）の
+    形もここで検証し、不正なら黙って捨てずに止まる。"""
     if not isinstance(data, dict):
-        return _empty_state(), False
-    if data.get("schema") == SCHEMA_VERSION:
-        out = _empty_state()
-        out.update(data)
-        return out, False
-    out = _empty_state()
-    for k in ("cooldowns", "holds", "history"):
-        if isinstance(data.get(k), dict):
-            out[k] = data[k]
-    for mac, rec in (data.get("bans") or {}).items():
-        nmac = norm_mac(mac or "")
-        if not nmac or not isinstance(rec, dict):
-            continue
-        rec = dict(rec)
-        rec.setdefault("mac", nmac)
-        rec.setdefault("gen", 1)
-        rec.setdefault("targets",
-                       [{"type": "mac", "value": nmac}])
-        out["bans"][nmac] = {legacy_executor: rec}
-    return out, True
+        raise ValueError("state must be an object")
+    if data.get("schema") != SCHEMA_VERSION:
+        raise ValueError(
+            "unsupported state schema: %r (expected %d); "
+            "release existing self-applied bans before "
+            "initialising state" % (data.get("schema"),
+                                    SCHEMA_VERSION))
+    empty = _empty_state()
+    if set(data) != set(empty):
+        raise ValueError("state keys mismatch: %s"
+                         % sorted(set(data) ^ set(empty)))
+    for key, value in empty.items():
+        if isinstance(value, dict) and not isinstance(data[key], dict):
+            raise ValueError("state.%s must be an object" % key)
+    if isinstance(data["seq"], bool) \
+            or not isinstance(data["seq"], int):
+        raise ValueError("state.seq must be an integer")
+    for eid, entry in data["applied"].items():
+        if not isinstance(entry, dict) \
+                or set(entry) - {"command", "timeout_seconds", "units"} \
+                or not isinstance(entry.get("units"), dict):
+            raise ValueError("state.applied.%s is malformed" % eid)
+        if entry.get("command") is not None and \
+                not isinstance(entry["command"], str):
+            raise ValueError("state.applied.%s.command malformed" % eid)
+        for unit, urec in entry["units"].items():
+            if not _valid_unit_id(unit) \
+                    or not isinstance(urec, dict) \
+                    or set(urec) != {"targets"} \
+                    or not isinstance(urec["targets"], dict):
+                raise ValueError(
+                    "state.applied.%s unit record malformed" % eid)
+            for tkey, trec in urec["targets"].items():
+                ttype, sep, value = str(tkey).partition(":")
+                if not sep or ttype not in ("mac", "ip") \
+                        or not ExecutorRunner._norm_target(ttype, value) \
+                        or not isinstance(trec, dict) \
+                        or not isinstance(
+                            trec.get("command_expires_at"), (int, float)) \
+                        or isinstance(trec.get("command_expires_at"),
+                                      bool):
+                    raise ValueError(
+                        "state.applied.%s target record malformed" % eid)
+    return data
 
 
 class State:
-    def __init__(self, legacy_executor="pihole"):
+    def __init__(self):
         # 状態トランザクション全体（判定・候補生成・保存・確定切替）を
         # 守る単一ロック。再入可能にして補助関数からも取得できる。
         self.lock = threading.RLock()
-        raw = load_json(STATE_PATH, None)
-        self.data, migrated = migrate_state(
-            raw if raw is not None else _empty_state(), legacy_executor)
-        if migrated:
-            # 移行前バックアップを残してから原子的に保存する。
-            # 再実行可能: 移行済み state は schema で判別できる。
-            try:
-                if os.path.exists(STATE_PATH):
-                    with open(STATE_PATH, "rb") as f:
-                        blob = f.read()
-                    with open(STATE_PATH + ".v1.bak", "wb") as f:
-                        f.write(blob)
-                self.save_data(self.data)
-            except OSError:
-                pass
+        if os.path.exists(STATE_PATH):
+            raw = load_json(STATE_PATH, None)
+            if raw is None:
+                raise ValueError("state file is unreadable/corrupt: %s"
+                                 % STATE_PATH)
+            self.data = validate_state(raw)
+        else:
+            self.data = _empty_state()
 
     @staticmethod
     def save_data(data):
@@ -889,10 +1015,7 @@ class Daemon:
         self.policy = policy
         self.log = Log(LOG_PATH)
         self.registry = validate_executors(policy)
-        legacy = [eid for eid, c in self.registry.items()
-                  if c.get("legacy")]
-        self.state = State(legacy[0] if legacy else
-                           policy.get("legacy_executor", "pihole"))
+        self.state = State()
         self.runner = ExecutorRunner(self.log, policy, self.registry)
         self.collector = Collector(policy)
         self.talker = Talker(self.log, policy.get("lang"))
@@ -914,6 +1037,10 @@ class Daemon:
         # Reconcile スレッドのみ。命令保存成功後に Event で起こすが、
         # 周期的な全体照合は置き換えない。
         self._recon_wake = threading.Event()
+        self._recon_wakes = {}
+        self._recon_locks = {}
+        self._recon_threads = {}
+        self._recon_results_lock = threading.Lock()
         self._stop = threading.Event()
         self._tick_ready = threading.Event()
         self._threads = {}
@@ -1119,8 +1246,13 @@ class Daemon:
                 return False
             self.state.data = candidate
             if wake:
-                self._recon_wake.set()
+                self._wake_reconcile()
             return True
+
+    def _wake_reconcile(self):
+        self._recon_wake.set()
+        for event in list(self._recon_wakes.values()):
+            event.set()
 
     def _state_snapshot(self):
         """整合した深いコピー。可変参照をロック外へ返さない。"""
@@ -1135,17 +1267,17 @@ class Daemon:
             if os.path.exists(STATE_PATH):
                 return False  # 読めない/壊れている: 確認できるまで停止
             raw = _empty_state()  # ファイル無し = 確定状態は空
-        legacy = [eid for eid, c in self.registry.items()
-                  if c.get("legacy")]
-        data, _migrated = migrate_state(
-            raw, legacy[0] if legacy else
-            self.policy.get("legacy_executor", "pihole"))
+        try:
+            data = validate_state(raw)
+        except ValueError as e:
+            self.log.write("state_reload_invalid", error=str(e)[:200])
+            return False
         self.state.data = data
         self._halted = False
         self.log.write("state_reloaded_after_commit_unknown")
         # 確定状態がメモリと食い違っていた可能性がある。物理状態の
         # 収束を周期待ちにしない。
-        self._recon_wake.set()
+        self._wake_reconcile()
         return True
 
     def _ensure_state_confirmed(self):
@@ -1215,21 +1347,47 @@ class Daemon:
 
     @staticmethod
     def _episode_key(eid, rec):
-        """解除累積のエピソード識別子（R41）。req があればそれが
-        エピソードであり、同一 MAC・trigger_class・req の解除は
-        executor ごと・一括を問わず一回だけ計上する。req の無い
-        旧レコードは、受理時刻・trigger・origin・reason・
-        evidence が全て一致するものだけを同一検知の旧命令として
-        一回に畳み、それ以外は無関係な旧命令として個別に計上
-        する（一律に同一視しない）。"""
-        req = rec.get("req")
-        if req:
-            return "req:" + str(req)
-        return "legacy:" + json.dumps(
-            [rec.get("banned_at"), rec.get("trigger"),
-             rec.get("origin"), rec.get("reason"),
-             rec.get("evidence")],
-            sort_keys=True, ensure_ascii=False, default=str)
+        """解除累積のエピソード識別子（R41）。req がエピソードであり、
+        同一 MAC・trigger_class・req の解除は executor ごと・一括を
+        問わず一回だけ計上する。"""
+        return "req:" + str(rec["req"])
+
+    @staticmethod
+    def _cooldown_until(rec):
+        """抑制が効く最終期限。人間解除由来の期限（human_until）は
+        後続の LLM 解除で短縮・上書きされない（R47）。"""
+        if not isinstance(rec, dict):
+            return 0
+        try:
+            until = int(rec.get("until", 0))
+        except (TypeError, ValueError):
+            until = 0
+        try:
+            human_until = int(rec.get("human_until", 0))
+        except (TypeError, ValueError):
+            human_until = 0
+        return max(until, human_until)
+
+    @classmethod
+    def _cooldown_suppression(cls, rec):
+        """有効な抑制の由来。'human' / 'llm' / 'unknown' / None。
+
+        人間期限が残っていれば、後続 LLM 解除で released_by が
+        書き換わっていても人間抑制として扱う。由来不明は相関で
+        突破できない側に倒す。"""
+        if not isinstance(rec, dict):
+            return None
+        ts = now()
+        try:
+            human_until = int(rec.get("human_until", 0))
+        except (TypeError, ValueError):
+            human_until = 0
+        if human_until > ts:
+            return "human"
+        if cls._cooldown_until(rec) > ts:
+            return rec.get("released_by") \
+                if rec.get("released_by") == "llm" else "unknown"
+        return None
 
     def _apply_cooldown(self, data, mac, removed, released_by):
         """解除受理に伴う cooldown を candidate へ適用する。
@@ -1286,9 +1444,23 @@ class Daemon:
                     self.log.write("hold_set", mac=mac, count=count)
                     hold_info = (count,
                                  (rec.get("device") or {}).get("name"))
-            cd[tclass] = {"until": now() + hours * 3600,
-                          "released_by": released_by, "count": count,
-                          "counted": counted}
+            # R47: 人間解除由来の抑制期限は後続の LLM 解除で
+            # 弱めない。同一深刻度でも human_until を保持し、
+            # 人間解除なら期限を延ばす方向にだけ更新する。
+            try:
+                prev_human_until = int(prev.get("human_until", 0))
+            except (TypeError, ValueError):
+                prev_human_until = 0
+            until = now() + hours * 3600
+            human_until = prev_human_until
+            if released_by == "human":
+                human_until = max(human_until, until)
+            rec_cd = {"until": until,
+                      "released_by": released_by, "count": count,
+                      "counted": counted}
+            if human_until:
+                rec_cd["human_until"] = human_until
+            cd[tclass] = rec_cd
         if not cd:
             data["cooldowns"].pop(mac, None)
             return hold_info
@@ -1297,8 +1469,7 @@ class Daemon:
         live = {self._episode_key(eid, rec)
                 for eid, rec in data["bans"].get(mac, {}).items()}
         live |= {"req:" + str(rec["req"])
-                 for rec in data["provisional"].values()
-                 if rec.get("req")}
+                 for rec in data["provisional"].values()}
         for rec_cd in cd.values():
             if isinstance(rec_cd, dict) and rec_cd.get("counted"):
                 rec_cd["counted"] = [e for e in rec_cd["counted"]
@@ -1323,13 +1494,681 @@ class Daemon:
         if tclass == "test":
             cd = {}
         for cls, rec in cd.items():
-            if rec["until"] > now() and \
+            until = self._cooldown_until(rec)
+            if until > now() and \
                     SEVERITY.get(tclass, 1) <= SEVERITY.get(cls, 1):
                 self.log.write("refuse_cooldown", mac=mac,
                                trigger_class=tclass, cooldown_class=cls)
                 return {"ok": False,
-                        "error": f"cooldown ({cls}) until {rec['until']}"}
+                        "error": f"cooldown ({cls}) until {until}"}
         return None
+
+    # --- 複数センサー統合判定: 観測・相関・強制 KEEP ---
+    # 観測は MAC 単位で保持し executor ごとに複製しない。相関判定は
+    # REPORT 受理時に行い、相関窓は判定材料の抽出条件であって強制
+    # KEEP の有効期限ではない。強制 KEEP は機械 BAN 命令に付随し
+    # エピソード内で単調に維持する。人間判断（人間命令・人間解除
+    # 由来の抑制・HOLD）は相関で突破せず、アラートのみ出す。
+    # 相関による cooldown 突破は LLM 解除由来の抑制に限る。
+
+    def _corr_window(self):
+        try:
+            return max(60, int(self.policy.get(
+                "correlation_window_seconds", 3600)))
+        except (TypeError, ValueError):
+            return 3600
+
+    def _corr_min_detectors(self):
+        try:
+            return max(2, int(self.policy.get(
+                "correlation_min_detectors", 2)))
+        except (TypeError, ValueError):
+            return 2
+
+    def _obs_caps(self):
+        def cap(key, default):
+            try:
+                return max(1, int(self.policy.get(key, default)))
+            except (TypeError, ValueError):
+                return default
+        return (cap("observation_per_mac_max", 20),
+                cap("observation_total_max", 1000))
+
+    def _incomplete_retention(self):
+        """欠落フラグの保持期限（観測保持と同じ相関窓の2倍）。"""
+        return self._corr_window() * 2
+
+    def _valid_incomplete_flag(self, flag, ts=None):
+        """保持期限内の欠落フラグなら発生時刻 int を、期限切れ・
+        不正値なら None を返す（R74）。prune の削除条件
+        （flag_ts < ts - retention）と境界を揃える。"""
+        try:
+            flag_ts = int(flag)
+        except (TypeError, ValueError):
+            return None
+        if flag_ts <= 0:
+            return None
+        ts = now() if ts is None else ts
+        if flag_ts < ts - self._incomplete_retention():
+            return None
+        return flag_ts
+
+    def _incomplete_flag_value(self, data, mac, ts=None):
+        """有効な欠落フラグの値（発生時刻）。無ければ None。
+
+        dict と機械命令付随フラグの両方を見て、保持期限内の
+        ものだけを対象に最新の欠落時刻を返す（R74: 期限切れ
+        フラグを捕捉・継承して復活させない）。"""
+        ts = now() if ts is None else ts
+        values = []
+        flag = self._valid_incomplete_flag(
+            data.get("observation_incomplete", {}).get(mac), ts)
+        if flag is not None:
+            values.append(flag)
+        for rec in data.get("bans", {}).get(mac, {}).values():
+            if rec.get("origin") == "machine":
+                flag = self._valid_incomplete_flag(
+                    rec.get("observation_incomplete"), ts)
+                if flag is not None:
+                    values.append(flag)
+        return max(values) if values else None
+
+    def _incomplete_effective(self, data, mac, ts=None):
+        """情報欠落が有効か。保持期限内の dict エントリか、有効な
+        機械命令へ付随させた期限内フラグ（R65）のどちらかが
+        あれば有効。期限切れフラグだけでは有効にしない（R74）。
+        これは期限評価であり、解除保留の確定状態ではない（R76）。"""
+        return self._incomplete_flag_value(data, mac, ts) is not None
+
+    def _incomplete_recorded(self, data, mac):
+        """解除保留として記録済みの欠落があるか（R76）。
+
+        期限判定と保留解消の確定を分ける: フラグが state に
+        残っている間は保留が確定状態であり、保持期限を過ぎた
+        だけでは解消しない。解消は prune がフラグを削除する
+        状態変更トランザクションで確定し、その際に gen 更新も
+        同じトランザクションで行う。時刻だけで保留が解けると、
+        gen が変わらないまま古い verdict が通ってしまう。
+        不正値のフラグも、prune が落とすまでは記録済みとして
+        扱う（安全側。tick の prune が数秒で確定させる）。"""
+        if data.get("observation_incomplete", {}).get(mac):
+            return True
+        return any(
+            rec.get("origin") == "machine"
+            and rec.get("observation_incomplete")
+            for rec in data.get("bans", {}).get(mac, {}).values())
+
+    def _propagate_incomplete(self, data, mac, flag=None, ts=None):
+        """欠落は MAC 単位の判断材料（R68/R71）。有効な欠落が
+        あれば対象 MAC の全機械命令へフラグを引き継がせ、保持
+        命令が部分解除・TTL 満了・許可取消・人間引継ぎ・暫定
+        合流で消えても残存命令の LLM 解除保留を失わせない。
+        flag は保持命令を消す前に捕捉した値を渡す（消滅後に
+        判定すると欠落自体が見えなくなるため）。ただし保持
+        期限切れの flag は継承せず復活させない（R74）。複数の
+        有効フラグがある場合は最新の欠落時刻に揃える。人間
+        命令には付けない。新規 BAN・TTL 延長・cooldown 突破の
+        根拠にはしない。変更があれば True。"""
+        ts = now() if ts is None else ts
+        candidates = []
+        passed = self._valid_incomplete_flag(flag, ts)
+        if passed is not None:
+            candidates.append(passed)
+        current = self._incomplete_flag_value(data, mac, ts)
+        if current is not None:
+            candidates.append(current)
+        if not candidates:
+            return False
+        flag = max(candidates)
+        changed = False
+        for rec in data.get("bans", {}).get(mac, {}).values():
+            if rec.get("origin") == "machine" \
+                    and self._valid_incomplete_flag(
+                        rec.get("observation_incomplete"), ts) != flag:
+                rec["observation_incomplete"] = flag
+                changed = True
+        return changed
+
+    def _material_snapshot(self, data):
+        """MAC ごとの判断材料（適格観測集合＋記録済み欠落保留）。
+        prune 前後比較で gen 更新が要る MAC を抽出する（R61）。
+
+        欠落は期限評価（_incomplete_effective）ではなく記録済み
+        保留（_incomplete_recorded）で見る（R76）。期限評価だと
+        prune 前の時点で既に解消扱いになり、prune がフラグを
+        削除しても前後差が出ず、保留解消に gen 更新が伴わない。
+        記録済みで見れば、削除そのものが材料変化として検出され、
+        保留解消と gen 更新が同一トランザクションになる。"""
+        macs = set(data.get("observations", {})) \
+            | set(data.get("observation_incomplete", {})) \
+            | set(data.get("bans", {}))
+        return {m: (frozenset(self._eligible_observation_ids(data, m)),
+                    self._incomplete_recorded(data, m))
+                for m in macs}
+
+    def _prune_observations(self, data, ts=None, exclude_mac=None):
+        """保持期限（相関窓の2倍）と件数上限で観測を整理する。
+
+        上限で窓内の適格観測を落とした場合は情報欠落として記録し、
+        LLM 自動解除を保留する（M22）。窓内の各 detector 最新適格
+        観測を可能な範囲で優先保持するが、優先対象自体が上限を
+        超える場合も件数上限は必ず守る（R52）。関連メタデータ
+        （observation_ids・correlation_alerts・report_ids）も
+        有限に保つ。強制 KEEP の成立事実（detectors/since）は
+        観測履歴の削除で消さない。"""
+        ts = now() if ts is None else ts
+        retention = self._corr_window() * 2
+        per_mac, total_max = self._obs_caps()
+        observations = data.setdefault("observations", {})
+        incomplete = data.setdefault("observation_incomplete", {})
+        material_before = self._material_snapshot(data)
+
+        def _ts(r):
+            try:
+                return int(r.get("ts", 0))
+            except (TypeError, ValueError):
+                return 0
+
+        for mac in list(observations):
+            rows = [r for r in observations.get(mac, [])
+                    if isinstance(r, dict) and _ts(r) >= ts - retention]
+            rows.sort(key=_ts)
+            if len(rows) > per_mac:
+                latest = {}
+                for r in rows:
+                    if r.get("eligible") and r.get("detector_id") \
+                            and _ts(r) >= ts - self._corr_window():
+                        latest[r["detector_id"]] = r
+                # 優先保持は新しい順に上限まで。それでも枠が残れば
+                # 残りを新しい順に埋める。保持集合は常に per_mac 以下。
+                priority = sorted(latest.values(), key=_ts,
+                                  reverse=True)
+                keep = priority[:per_mac]
+                keep_ids = {id(r) for r in keep}
+                if len(keep) < per_mac:
+                    rest = sorted(
+                        (r for r in rows if id(r) not in keep_ids),
+                        key=_ts, reverse=True)
+                    keep.extend(rest[:per_mac - len(keep)])
+                    keep_ids = {id(r) for r in keep}
+                dropped = [r for r in rows if id(r) not in keep_ids]
+                if any(r.get("eligible") for r in dropped):
+                    incomplete[mac] = ts
+                rows = sorted(keep, key=_ts)
+            if rows:
+                observations[mac] = rows
+            else:
+                observations.pop(mac, None)
+        total = sum(len(v) for v in observations.values())
+        while total > total_max:
+            # 全体上限: 窓内 detector 最新適格観測でないものから
+            # 古い順に落とし、それでも足りなければ優先対象も
+            # 古い順に落とす（上限は絶対）。
+            latest_ids = set()
+            for rows in observations.values():
+                latest = {}
+                for r in rows:
+                    if r.get("eligible") and r.get("detector_id") \
+                            and _ts(r) >= ts - self._corr_window():
+                        latest[r["detector_id"]] = r
+                latest_ids.update(id(r) for r in latest.values())
+            candidates = []
+            for mac, rows in observations.items():
+                for r in rows:
+                    candidates.append(
+                        (id(r) in latest_ids, _ts(r), mac, r))
+            if not candidates:
+                break
+            candidates.sort(key=lambda x: (x[0], x[1]))
+            _prio, _t, oldest_mac, dropped = candidates[0]
+            observations[oldest_mac].remove(dropped)
+            if dropped.get("eligible"):
+                incomplete[oldest_mac] = ts
+            if not observations[oldest_mac]:
+                observations.pop(oldest_mac, None)
+            total -= 1
+        # 情報欠落の保留は保持期限を過ぎたら解消する。
+        for mac in list(incomplete):
+            try:
+                inc_ts = int(incomplete.get(mac, 0))
+            except (TypeError, ValueError):
+                inc_ts = 0
+            if inc_ts < ts - retention:
+                incomplete.pop(mac, None)
+        # 命令付随フラグ（R65）も同じ保持期限で解消する。
+        for cmds in data.get("bans", {}).values():
+            for rec in cmds.values():
+                flag = rec.get("observation_incomplete")
+                if flag:
+                    try:
+                        flag_ts = int(flag)
+                    except (TypeError, ValueError):
+                        flag_ts = 0
+                    if flag_ts < ts - retention:
+                        rec.pop("observation_incomplete", None)
+        # R65: 欠落 dict 自体にも件数上限を付ける。有効な機械命令
+        # を持つ MAC の欠落は単純削除せず命令付随フラグへ移し、
+        # 自動解除保留を維持したまま dict を有限に保つ。命令の
+        # 無い MAC は古い順に落とす（保留対象が無いため安全）。
+        try:
+            incomplete_max = max(1, int(self.policy.get(
+                "observation_incomplete_max", total_max)))
+        except (TypeError, ValueError):
+            incomplete_max = total_max
+        def _inc_ts(m):
+            try:
+                return int(incomplete.get(m, 0))
+            except (TypeError, ValueError):
+                return 0
+        while len(incomplete) > incomplete_max:
+            no_ban = [m for m in incomplete
+                      if not any(r.get("origin") == "machine"
+                                 for r in data.get("bans", {})
+                                 .get(m, {}).values())]
+            pool = no_ban or list(incomplete)
+            oldest = min(pool, key=_inc_ts)
+            if not no_ban:
+                for rec in data.get("bans", {}).get(oldest, {}).values():
+                    if rec.get("origin") == "machine":
+                        rec["observation_incomplete"] = \
+                            incomplete[oldest]
+            incomplete.pop(oldest, None)
+        # 相関アラート抑制情報にも寿命と件数上限を付ける（R52）。
+        alerts = data.setdefault("correlation_alerts", {})
+        for mac in list(alerts):
+            rec = alerts.get(mac) or {}
+            try:
+                alert_ts = int(rec.get("ts", 0))
+            except (TypeError, ValueError):
+                alert_ts = 0
+            if alert_ts < ts - retention:
+                alerts.pop(mac, None)
+        while len(alerts) > total_max:
+            oldest = min(
+                alerts,
+                key=lambda m: int((alerts.get(m) or {}).get("ts", 0))
+                if str((alerts.get(m) or {}).get("ts", 0)).lstrip("-")
+                .isdigit() else 0)
+            alerts.pop(oldest, None)
+        # 命令側の観測 ID 参照は現存する観測だけに絞る（累積防止）。
+        # forced_keep 本体（detectors/since/window）は残す。
+        for mac, cmds in data.get("bans", {}).items():
+            live_ids = {r.get("id")
+                        for r in observations.get(mac, [])}
+            for rec in cmds.values():
+                if rec.get("observation_ids") is not None:
+                    rec["observation_ids"] = [
+                        i for i in rec["observation_ids"]
+                        if i in live_ids][:per_mac]
+                fk = rec.get("forced_keep")
+                if isinstance(fk, dict) \
+                        and fk.get("observation_ids") is not None:
+                    fk["observation_ids"] = [
+                        i for i in fk["observation_ids"]
+                        if i in live_ids][:per_mac]
+        self._prune_report_ids(data, ts=ts)
+        # R61: 全体上限 prune は MAC 横断で効く。判断材料が実質
+        # 変化した全 MAC（欠落発生・解消含む）の既存機械命令へ
+        # gen 更新を反映し、古い verdict を通さない。exclude_mac
+        # は呼び出し側が同一トランザクションで同期する対象 MAC。
+        material_after = self._material_snapshot(data)
+        for m in set(material_before) | set(material_after):
+            if m == exclude_mac:
+                continue
+            if material_before.get(m) != material_after.get(m) \
+                    and data.get("bans", {}).get(m):
+                self._sync_observation_material(data, m)
+
+    # --- report_id 再送識別（R59） ---
+    # 認証済み detector の範囲で有限期間保持する。観測が削除され
+    # たり IP の帰属が変わったりしても、再送を新規検知として
+    # 扱わない。保持は期限＋件数上限で有限にする。
+
+    def _report_id_retention(self):
+        try:
+            return max(60, int(self.policy.get(
+                "report_id_retention_seconds", 86400)))
+        except (TypeError, ValueError):
+            return 86400
+
+    def _report_id_cap(self):
+        try:
+            return max(1, int(self.policy.get(
+                "report_id_max", 1000)))
+        except (TypeError, ValueError):
+            return 1000
+
+    @staticmethod
+    def _report_id_key(detector_id, report_id):
+        return json.dumps([detector_id, report_id],
+                          ensure_ascii=False)
+
+    def _prune_report_ids(self, data, ts=None):
+        ts = now() if ts is None else ts
+        registry = data.setdefault("report_ids", {})
+        retention = self._report_id_retention()
+        for key in list(registry):
+            rec = registry.get(key) or {}
+            try:
+                rec_ts = int(rec.get("ts", 0))
+            except (TypeError, ValueError):
+                rec_ts = 0
+            if rec_ts < ts - retention:
+                registry.pop(key, None)
+        while len(registry) > self._report_id_cap():
+            def _rec_ts(key):
+                try:
+                    return int((registry.get(key) or {}).get("ts", 0))
+                except (TypeError, ValueError):
+                    return 0
+            registry.pop(min(registry, key=_rec_ts), None)
+
+    def _find_report_id(self, data, detector_id, report_id):
+        if not detector_id or not report_id:
+            return None
+        rec = data.get("report_ids", {}).get(
+            self._report_id_key(detector_id, report_id))
+        if not isinstance(rec, dict):
+            return None
+        try:
+            rec_ts = int(rec.get("ts", 0))
+        except (TypeError, ValueError):
+            return None
+        if rec_ts < now() - self._report_id_retention():
+            return None
+        return rec
+
+    def _record_report_id(self, data, detector_id, report_id,
+                          accepted, ok):
+        if not detector_id or not report_id:
+            return
+        registry = data.setdefault("report_ids", {})
+        registry[self._report_id_key(detector_id, report_id)] = {
+            "ts": now(), "accepted": accepted, "ok": bool(ok)}
+        self._prune_report_ids(data)
+
+    def _find_duplicate_observation(self, data, mac, obs):
+        """同一 detector の再送（report_id 一致）か、窓内の同一材料
+        の重複なら既存観測を返す（M21/R42）。"""
+        rows = data.get("observations", {}).get(mac, [])
+        report_id = obs.get("report_id")
+        material = self._report_material(obs)
+        for r in rows:
+            if r.get("detector_id") != obs.get("detector_id"):
+                continue
+            if report_id and r.get("report_id") == report_id:
+                return r
+            if not report_id and r.get("eligible") \
+                    and int(r.get("ts", 0)) >= obs["ts"] - self._corr_window() \
+                    and self._report_material(r) == material:
+                return r
+        return None
+
+    def _record_observation(self, data, mac, obs):
+        """candidate へ観測を記録する。重複なら既存を返し追加しない。
+        戻り値は (観測レコード, 新規追加したか)。"""
+        dup = self._find_duplicate_observation(data, mac, obs)
+        if dup is not None:
+            return dup, False
+        rec = dict(obs)
+        # 観測 evidence の容量上限（全体上限と合わせて state 肥大を
+        # 防ぐ）。切り捨ては情報欠落として記録する。
+        try:
+            ev_size = len(json.dumps(rec.get("evidence"),
+                                     ensure_ascii=False,
+                                     default=str).encode())
+        except (TypeError, ValueError):
+            ev_size = 0
+        if ev_size > 16384:
+            rec["evidence"] = {"truncated": True,
+                               "original_bytes": ev_size}
+            data.setdefault("observation_incomplete", {})[mac] = \
+                rec["ts"]
+        rec["id"] = "obs-%d" % self._next_seq(data)
+        rec.setdefault("eligible", True)
+        data.setdefault("observations", {}).setdefault(mac, []).append(rec)
+        self._prune_observations(data, ts=rec["ts"], exclude_mac=mac)
+        # prune で自分自身が落ちた場合は欠落として扱う（相関材料に
+        # ならない）。通常は最新観測が落ちることはない。
+        return rec, True
+
+    def _correlation(self, data, mac, current):
+        """今回の観測を起点に相関を判定する。窓内に異なる
+        detector_id の適格観測が閾値以上あれば相関成立。
+        test/canary・detector 不明・適格外は数えない。"""
+        if not current.get("detector_id") \
+                or current.get("trigger_class") == "test" \
+                or not current.get("eligible", True):
+            return None
+        window = self._corr_window()
+        rows = list(data.get("observations", {}).get(mac, []))
+        if not any(r.get("id") == current.get("id") for r in rows):
+            rows.append(current)
+        kinds = {}
+        for r in rows:
+            if not r.get("eligible", True):
+                continue
+            if r.get("trigger_class") == "test":
+                continue
+            detector_id = r.get("detector_id")
+            if not detector_id:
+                continue
+            ts = int(r.get("ts", 0))
+            if current["ts"] - window <= ts <= current["ts"]:
+                kinds.setdefault(detector_id, []).append(r)
+        if len(kinds) < self._corr_min_detectors():
+            return None
+        return {"detectors": sorted(kinds),
+                "observation_ids": sorted(
+                    r["id"] for rs in kinds.values() for r in rs
+                    if r.get("id")),
+                "window_seconds": window}
+
+    def _eligible_observation_ids(self, data, mac):
+        return sorted(r["id"] for r in
+                      data.get("observations", {}).get(mac, [])
+                      if r.get("eligible", True) and r.get("id"))
+
+    def _sync_observation_material(self, data, mac, already_bumped=()):
+        """観測材料の実質変化を、判断材料を共有する全ての既存
+        機械命令へ反映する（R48/R50）。
+
+        LLM には MAC 単位の観測一覧を渡すため、別 executor 向け
+        観測・執行拒否だが有効な観測・証拠欠落でも、既存命令の
+        gen を更新して古い verdict を拒否できるようにする。
+        observation_ids は「その命令の判定で評価対象になる適格
+        観測集合」に同期し、RELEASE 時の適格外化範囲と一致させる。
+        already_bumped は同一トランザクションで既に gen 更新済み
+        の executor（重複 REPORT 等で二重に上げない）。新規作成
+        命令は呼び出し側で除外する。"""
+        eligible_ids = self._eligible_observation_ids(data, mac)
+        for eid, rec in data.get("bans", {}).get(mac, {}).items():
+            if rec.get("origin") != "machine":
+                continue
+            rec["observation_ids"] = list(eligible_ids)
+            if eid not in already_bumped:
+                self._invalidate_verification(
+                    rec, trigger=rec.get("trigger"))
+
+    def _apply_forced_keep(self, data, mac, correlation):
+        """相関成立を対象 MAC の有効な機械命令全体へ反映する
+        （R49）。今回の REPORT の executor に限定しない。人間
+        命令は変更せず、新規 executor の追加も TTL 延長もしない。
+        戻り値は新規に強制 KEEP が付いたか。"""
+        machine_recs = [rec for rec in
+                        data.get("bans", {}).get(mac, {}).values()
+                        if rec.get("origin") == "machine"
+                        and rec.get("expires_at", 0) > now()]
+        forced_keep_new = False
+        eligible_ids = self._eligible_observation_ids(data, mac)
+        for rec in machine_recs:
+            prev = rec.get("forced_keep") or {}
+            if not prev:
+                forced_keep_new = True
+            rec["forced_keep"] = {
+                "detectors": sorted(
+                    set(prev.get("detectors") or [])
+                    | set(correlation["detectors"])),
+                # 根拠 ID は現存する適格観測に絞って有限に保つ。
+                # 成立事実自体は detectors/since が保持する（R52）。
+                "observation_ids": sorted(
+                    (set(prev.get("observation_ids") or [])
+                     | set(correlation["observation_ids"]))
+                    & set(eligible_ids)),
+                "since": prev.get("since") or now(),
+                "window_seconds": correlation["window_seconds"],
+            }
+        return forced_keep_new, bool(machine_recs)
+
+    def _blocking_cooldowns(self, data, mac, tclass):
+        """この深刻度の機械 REPORT を抑止する cooldown 一覧。"""
+        if tclass == "test":
+            return []
+        out = []
+        for cls, rec in data.get("cooldowns", {}).get(mac, {}).items():
+            if self._cooldown_until(rec) > now() and \
+                    SEVERITY.get(tclass, 1) <= SEVERITY.get(cls, 1):
+                out.append((cls, rec))
+        return out
+
+    @staticmethod
+    def _mark_observations_ineligible(data, mac, ids, by):
+        if not ids:
+            return
+        idset = set(ids)
+        for r in data.get("observations", {}).get(mac, []):
+            if r.get("id") in idset and r.get("eligible", True):
+                r["eligible"] = False
+                r["ineligible_by"] = by
+                r["ineligible_at"] = now()
+
+    def _release_observation_cleanup(self, data, mac, removed,
+                                     released_by):
+        """解除された命令に付随する観測を相関適格外にする（M18）。
+
+        部分解除では残る命令が参照する観測は適格のまま残す。
+        人間解除で命令が全て無くなった場合は、解除時点までの
+        適格観測を全て適格外にする（人間判断の範囲）。"""
+        remaining = set()
+        for rec in data.get("bans", {}).get(mac, {}).values():
+            remaining.update(rec.get("observation_ids") or [])
+        removed_ids = set()
+        for rec in removed.values():
+            removed_ids.update(rec.get("observation_ids") or [])
+        if released_by == "llm":
+            # R50: LLM の評価範囲は MAC 単位の観測全体。命令に
+            # 紐付いていなかった観測（cooldown 拒否時等）も、
+            # 正常判断済みとして適格外にする。ただし残る命令が
+            # 参照する観測は部分解除で一括消去しない。
+            removed_ids.update(
+                self._eligible_observation_ids(data, mac))
+        before_eligible = set(
+            self._eligible_observation_ids(data, mac))
+        self._mark_observations_ineligible(
+            data, mac, removed_ids - remaining, released_by)
+        if before_eligible != set(
+                self._eligible_observation_ids(data, mac)) \
+                and data.get("bans", {}).get(mac):
+            # 適格性変化は残る機械命令の判断材料変化（R48）。
+            self._sync_observation_material(data, mac)
+        if released_by == "human" and not data.get("bans", {}).get(mac):
+            ids = [r["id"] for r in
+                   data.get("observations", {}).get(mac, [])
+                   if r.get("eligible", True) and r.get("id")]
+            self._mark_observations_ineligible(data, mac, ids, "human")
+        if not data.get("bans", {}).get(mac):
+            data.get("observation_incomplete", {}).pop(mac, None)
+
+    def _human_suppression(self, data, mac, tclass):
+        """相関で覆してはならない抑制（HOLD・人間/由来不明 cooldown）。
+        強制 KEEP 適用の全経路で共通に使う（R60）。LLM 解除由来
+        cooldown は相関突破が許可されるため含めない。"""
+        if mac in data.get("holds", {}):
+            return "hold"
+        for _cls, rec in self._blocking_cooldowns(data, mac, tclass):
+            kind = self._cooldown_suppression(rec)
+            if kind == "human":
+                return "human_release_cooldown"
+            if kind != "llm":
+                return "cooldown_unknown_origin"
+        return None
+
+    def _record_observation_only(self, mac, observation, accepted,
+                                 suppression=None, name=None):
+        """執行しない REPORT の観測だけを記録して保存する。
+        相関が成立し人間判断に反する場合はアラートのみ出す。
+        戻り値は保存成功したか。"""
+        data = self._candidate()
+        incomplete_before = self._incomplete_recorded(data, mac)
+        if suppression is None:
+            # R60: executor 空等の経路で呼び出し側が抑制を渡し
+            # 忘れても、人間抑制・HOLD 下の相関はアラートのみ。
+            suppression = self._human_suppression(
+                data, mac, observation.get("trigger_class", "normal"))
+        obs_rec, added = self._record_observation(data, mac,
+                                                  observation)
+        obs_rec["accepted"] = accepted
+        # R69: 重複観測は新規相関を成立させない（過去の相関・
+        # 強制 KEEP を新規エピソードへ復活させない）。
+        correlation = self._correlation(data, mac, obs_rec) \
+            if added else None
+        alert_text = None
+        keep_text = None
+        if correlation:
+            obs_rec["correlation"] = correlation["detectors"]
+            if suppression:
+                # 人間判断・HOLD・保護に反する相関はアラートのみ。
+                alert_text = self._correlation_alert(
+                    data, mac, name, correlation, suppression)
+            else:
+                # 執行拒否でも有効な観測で相関が成立したら、既存の
+                # 機械命令全体に強制 KEEP を付ける（R49）。
+                forced_new, _has_machine = self._apply_forced_keep(
+                    data, mac, correlation)
+                if forced_new:
+                    keep_text = self.msg["correlation_keep"].format(
+                        label=device_label(mac, name),
+                        detectors=",".join(correlation["detectors"]))
+        # R48: 新規観測・証拠欠落は既存機械命令の判断材料変化。
+        # 重複観測では gen を上げない。
+        if added or incomplete_before != self._incomplete_recorded(
+                data, mac):
+            self._sync_observation_material(data, mac)
+        self._record_report_id(
+            data, observation.get("detector_id"),
+            observation.get("report_id"), accepted, False)
+        if not self._commit(data):
+            return False
+        if alert_text:
+            self._notify(alert_text)
+        if keep_text:
+            self.log.write("correlation_forced_keep", mac=mac,
+                           detectors=correlation["detectors"])
+            self._notify(keep_text)
+        return True
+
+    def _correlation_alert(self, data, mac, name, correlation,
+                           suppression):
+        """人間判断に反する相関のアラート（同一相関の連続通知抑制）。
+        candidate 内で呼ぶこと。通知自体は保存後にキューへ積む。"""
+        key = hashlib.sha256(json.dumps(
+            [correlation["detectors"], suppression,
+             correlation["observation_ids"]],
+            sort_keys=True).encode()).hexdigest()
+        alerts = data.setdefault("correlation_alerts", {})
+        prev = alerts.get(mac) or {}
+        if prev.get("key") == key and \
+                now() - int(prev.get("ts", 0)) < self._corr_window():
+            return None
+        alerts[mac] = {"key": key, "ts": now()}
+        self.log.write("correlation_alert", mac=mac,
+                       detectors=correlation["detectors"],
+                       suppression=suppression)
+        # 通知文は保存成功後に呼び出し側が送る（M19）。
+        return self.msg["correlation_alert"].format(
+            label=device_label(mac, name),
+            detectors=",".join(correlation["detectors"]),
+            suppression=suppression)
 
     # --- REPORT と evidence（R30: 不透明 JSON・検知器IDは認証由来） ---
 
@@ -1377,19 +2216,7 @@ class Daemon:
         世代を更新すること）。保持上限で切り捨てたら
         reports_truncated を記録する（R30-9）。戻り値は材料が
         変わったか。"""
-        reports = rec.get("reports")
-        if reports is None:
-            # 旧レコード: detector_id は推測せず不明のまま残す（R30-12）。
-            reports = [{"ts": rec.get("banned_at", now()),
-                        "detector_id": None,
-                        "trigger": rec.get("trigger", ""),
-                        "trigger_class": rec.get("trigger_class",
-                                                 "normal"),
-                        "reason": rec.get("reason", ""),
-                        "evidence": self._clean_evidence(
-                            rec.get("evidence", {}))}]
-            rec["reports"] = reports
-        rec.setdefault("reports_truncated", False)
+        reports = rec["reports"]
         material = self._report_material(report)
         if any(self._report_material(r) == material for r in reports):
             return False
@@ -1433,8 +2260,19 @@ class Daemon:
         """LLM 自動解除を保留すべき理由。無ければ None。
         切り捨て・検知器不明・未登録検知器では、LLM に keep を
         頼むのではなくプログラム側で保留する（R30-3/R30-9/R30-12）。"""
+        if rec.get("forced_keep"):
+            # 決定論相関 KEEP: LLM 自動解除を抑止する。人間解除と
+            # TTL 満了は妨げない（verify-loop は確認のみ）。
+            return "forced_keep"
         if rec.get("reports_truncated"):
             return "reports_truncated"
+        if self._incomplete_recorded(self.state.data,
+                                     rec.get("mac")):
+            # 観測上限による情報欠落: 欠落した材料で自動解除しない。
+            # 保持期限を過ぎても、prune がフラグ削除と gen 更新を
+            # 同一トランザクションで確定させるまでは保留を維持する
+            # （R76。時刻だけで解けると古い verdict が通る）。
+            return "observations_incomplete"
         reports = rec.get("reports")
         if not reports:
             return "unknown_detector"
@@ -1449,7 +2287,8 @@ class Daemon:
     # --- 命令受付: BAN / report ---
 
     def _accept_ban(self, mac, executor_ids, origin, reason, trigger,
-                    ttl, evidence, device, ip, detector_id=None):
+                    ttl, evidence, device, ip, detector_id=None,
+                    observation=None):
         """命令を candidate へ適用して永続化する（state.lock 内）。
         物理執行は Reconcile スレッドが行う。応答の成功は受理・
         永続化成功を意味し、applied/confirmed とは区別する。"""
@@ -1462,9 +2301,32 @@ class Daemon:
                   "trigger_class": tclass, "reason": reason,
                   "evidence": evidence}
         data = self._candidate()
+        # 観測記録・相関判定・命令更新を同一トランザクションで行う。
+        incomplete_before = self._incomplete_recorded(data, mac)
+        # R71: 期限切れ保持命令の破棄・人間引継ぎでフラグが
+        # 見えなくなる前に捕捉し、後で残存機械命令へ伝播する。
+        incomplete_flag = self._incomplete_flag_value(data, mac)
+        existing_gens = {
+            eid: int(rec.get("gen", 1))
+            for eid, rec in data.get("bans", {}).get(mac, {}).items()
+            if rec.get("origin") == "machine"}
+        obs_rec = None
+        obs_added = False
+        correlation = None
+        if observation is not None and origin == "machine":
+            obs_rec, obs_added = self._record_observation(
+                data, mac, observation)
+            correlation = self._correlation(data, mac, obs_rec) \
+                if obs_added else None
+        # R50: 新規命令の評価対象は、その時点で適格な観測全体。
+        # cooldown 拒否時に記録された観測も含め、RELEASE 時の
+        # 適格外化範囲と LLM の評価範囲を一致させる。
+        obs_ids = self._eligible_observation_ids(data, mac) \
+            if obs_rec is not None else []
         cmds = data["bans"].setdefault(mac, {})
         results = {}
         created = False
+        created_eids = set()
         material_changed = False
         episode_req = uuid.uuid4().hex[:12]
         for eid in executor_ids:
@@ -1504,6 +2366,7 @@ class Daemon:
                     "reports_truncated": False, "reverify_count": 0,
                     "device": device or {}, "req": episode_req, "gen": 1,
                     "seq": self._next_seq(data),
+                    "observation_ids": [],
                     "targets": targets}
                 results[eid] = "replaced" if rec else "banned"
                 created = created or not rec
@@ -1519,6 +2382,10 @@ class Daemon:
                 if self._apply_report_material(rec, report, reason,
                                                evidence, ip=ip):
                     material_changed = True
+                if obs_ids:
+                    rec["observation_ids"] = sorted(
+                        set(rec.get("observation_ids") or [])
+                        | set(obs_ids))
                 # 対象 IP は追加のみ（観測欠落で消さない、C06）
                 have = {(t["type"], t["value"])
                         for t in rec.get("targets", [])}
@@ -1537,10 +2404,55 @@ class Daemon:
                     "reports_truncated": False, "reverify_count": 0,
                     "device": device or {}, "req": episode_req, "gen": 1,
                     "seq": self._next_seq(data),
+                    "observation_ids": list(obs_ids),
                     "targets": self._targets_for(eid, mac, ip, snap)}
                 results[eid] = "banned"
                 created = True
+                created_eids.add(eid)
                 material_changed = True
+        # R68/R71: 欠落フラグを全機械命令へ引き継ぐ（新規命令・
+        # 人間引継ぎ後の残存命令を含む共通処理）。
+        self._propagate_incomplete(
+            data, mac,
+            flag=incomplete_flag
+            or self._incomplete_flag_value(data, mac))
+        # R48: 観測材料の変化を、今回の executor 以外の既存機械
+        # 命令にも反映する。同一トランザクションで既に gen が
+        # 上がった命令・新規命令は二重に上げない。
+        if obs_added or incomplete_before != self._incomplete_recorded(
+                data, mac):
+            already = set(created_eids)
+            for eid, rec in data.get("bans", {}).get(mac, {}).items():
+                if eid in existing_gens and int(
+                        rec.get("gen", 1)) != existing_gens[eid]:
+                    already.add(eid)
+            self._sync_observation_material(data, mac,
+                                            already_bumped=already)
+        forced_keep_new = False
+        alert_text = None
+        if correlation and origin == "machine":
+            # R49: 今回の executor に限定せず、対象 MAC の有効な
+            # 機械命令全体に強制 KEEP を付ける。人間命令は不変。
+            forced_keep_new, has_machine = self._apply_forced_keep(
+                data, mac, correlation)
+            if not has_machine and results and all(
+                    v == "human_ban_kept" for v in results.values()):
+                # 人間 BAN 中の相関はアラートのみ。人間命令の内容・
+                # 期限は変えず、強制 KEEP も付けない。
+                alert_text = self._correlation_alert(
+                    data, mac, (device or {}).get("name"), correlation,
+                    "human_ban")
+        if obs_rec is not None:
+            obs_rec["accepted"] = (
+                "banned" if created else
+                "extended" if "extended" in results.values() else
+                "kept")
+            if correlation:
+                obs_rec["correlation"] = correlation["detectors"]
+            self._record_report_id(
+                data, observation.get("detector_id"),
+                observation.get("report_id"),
+                obs_rec["accepted"], True)
         if not cmds:
             data["bans"].pop(mac, None)
         if origin == "human":
@@ -1560,11 +2472,20 @@ class Daemon:
                        executors=executor_ids)
         if not self._commit(data):
             return {"ok": False, "error": "state save failed; "
-                    "command not accepted", "accepted": []}
+                    "command not accepted", "retryable": True,
+                    "accepted": []}
         for eid, result in results.items():
             self.log.write("ban_accepted", mac=mac, ip=ip, executor=eid,
                            origin=origin, trigger=trigger,
                            result=result)
+        if alert_text:
+            self._notify(alert_text)
+        if forced_keep_new and correlation:
+            self.log.write("correlation_forced_keep", mac=mac,
+                           detectors=correlation["detectors"])
+            self._notify(self.msg["correlation_keep"].format(
+                label=device_label(mac, (device or {}).get("name")),
+                detectors=",".join(correlation["detectors"])))
         expires = max((data["bans"].get(mac, {})
                        .get(eid, {}).get("expires_at", 0)
                        for eid in executor_ids), default=0)
@@ -1577,10 +2498,17 @@ class Daemon:
                 "enforcement": "pending", "partial": None,
                 "applied": False, "confirmed": False,
                 "expires_at": expires,
+                "correlation": (correlation["detectors"]
+                                if correlation else None),
+                "forced_keep": bool(forced_keep_new or any(
+                    rec.get("forced_keep")
+                    for rec in data["bans"].get(mac, {}).values()
+                    if rec.get("origin") == "machine")),
                 "req": episode_req}
 
     def _accept_provisional(self, ip, origin, reason, trigger, ttl,
-                            evidence, device, detector_id=None):
+                            evidence, device, detector_id=None,
+                            report_id=None):
         """MAC 不明 IP の暫定執行（nft-wan のみ、§2/D02/D03）。
         state.lock 内で永続化のみ行い、物理執行は Reconcile へ委ねる。"""
         nip = _norm_ip(ip)
@@ -1599,7 +2527,7 @@ class Daemon:
                 or not self.registry["nft-wan"]["enabled"]:
             return {"ok": False,
                     "error": "nft-wan executor is not enabled"}
-        if not snap["configured"] or not snap["fresh_enough"]:
+        if not snap["configured"] or not snap["protection_ready"]:
             # 守るべき相手が見えていない状態で撃たない。
             self.log.write("refuse_provisional_stale", ip=nip)
             return {"ok": False, "error": "collector stale or "
@@ -1655,9 +2583,12 @@ class Daemon:
                 "req": req, "gen": 1, "seq": self._next_seq(data),
                 "targets": [{"type": "ip", "value": nip}]}
             result = "banned"
+        self._record_report_id(data, detector_id, report_id,
+                               result, True)
         if not self._commit(data):
             return {"ok": False, "error": "state save failed; "
-                    "command not accepted", "accepted": []}
+                    "command not accepted", "retryable": True,
+                    "accepted": []}
         self.log.write("provisional_accepted", ip=nip, origin=origin,
                        trigger=trigger, result=result)
         return {"ok": True, "result": result, "provisional": True,
@@ -1680,9 +2611,19 @@ class Daemon:
                                    else list(cmds)) if eid in cmds]
         if not targets:
             return {"ok": False, "error": "not banned"}
+        # R71: 保持命令の部分解除で欠落保留を失わないよう、
+        # 消す前にフラグを捕捉して残存機械命令へ伝播する。
+        incomplete_flag = self._incomplete_flag_value(data, mac)
         removed = {eid: cmds.pop(eid) for eid in targets}
         if not cmds:
             data["bans"].pop(mac, None)
+        else:
+            self._propagate_incomplete(data, mac,
+                                       flag=incomplete_flag)
+        # RELEASE 済み観測は相関適格外（M18）。部分解除では残る
+        # 命令が参照する観測を適格のまま残す。
+        self._release_observation_cleanup(data, mac, removed,
+                                          released_by)
         if released_by == "human":
             # R23: 人間解除より古い暫定命令を合流で復活させない。
             data.setdefault("human_seq", {})[mac] = \
@@ -1781,7 +2722,11 @@ class Daemon:
             candidate = self._candidate()
             if candidate["applied"].get(executor_id) == entry:
                 return True
-            candidate["applied"][executor_id] = copy.deepcopy(entry)
+            if entry is None:
+                candidate["applied"].pop(executor_id, None)
+            else:
+                candidate["applied"][executor_id] = \
+                    copy.deepcopy(entry)
             return self._commit(candidate, wake=False)
 
     @staticmethod
@@ -1829,6 +2774,7 @@ class Daemon:
         for eid, entry in results.items():
             entry = dict(entry)
             basis = entry.pop("_basis", None)
+            entry.pop("_stale", None)
             if entry.get("confirmed"):
                 stale = self._halted or basis is None or snap is None
                 if not stale:
@@ -1846,340 +2792,378 @@ class Daemon:
             out[eid] = entry
         return out
 
+    def _executor_ids(self, data):
+        return list(self.registry) + [
+            eid for eid in data["applied"] if eid not in self.registry]
+
+    def _recon_lock(self, executor_id):
+        with self._recon_results_lock:
+            return self._recon_locks.setdefault(
+                executor_id, threading.Lock())
+
     def reconcile_once(self):
-        """全登録 executor と退役 executor（applied に残るもの）を
-        全体照合する1回分。物理執行はこの経路だけが行い、実行は
-        単一の Reconcile スレッドに限る（テストでは直接呼んでよい）。
-        check 失敗を空集合にしない。部分成功を維持し、失敗した
-        方式・対象だけ次回再試行する。全体の時間予算・操作数制限・
-        個別照合引数は持たず、外部コマンド単体の timeout のみ使う。
-        状態ロックは外部 executor 実行中は保持しない。
-        R36: 照合中に命令が変わって計画が陳腐化したら、その
-        executor は confirmed=False（pending）とし次回照合で収束
-        させる。外部 I/O 中のロックや IPC 同期化はしない。
-        R33: 外部操作直前に確定状態を確認し、結果不明なら新規
-        操作を開始しない。R43: 同定取得中に結果不明になった
-        場合も、未確認のメモリ状態で計画・操作を開始せず次回
-        照合へ回す。R44: 結果には確認した命令集合の根拠を
-        保持し、公開時に現在の命令と再照合する。"""
+        """全 executor を1回照合する。executor 間は並行に実行し
+        （相互にブロックしない）、同一 executor は直列化する。
+        物理執行はこの経路（と executor 別ワーカー）だけが行う。"""
         if not self._ensure_state_confirmed():
-            # 永続化結果不明: 再読込できるまで執行しない（R11）。
             data = self._state_snapshot()
-            executor_ids = list(self.registry) + [
-                eid for eid in data["applied"]
-                if eid not in self.registry]
-            results = {eid: {"status": "unknown", "ops": 0,
-                             "done": 0, "failed": 0,
-                             "check": "halted", "confirmed": False}
-                       for eid in executor_ids}
-            self._last_reconcile_results = copy.deepcopy(results)
+            results = {eid: {"status": "unknown", "ops": 0, "done": 0,
+                             "failed": 0, "skipped": 0,
+                             "check": "halted", "confirmed": False,
+                             "units_observed": 0, "unknown_units": []}
+                       for eid in self._executor_ids(data)}
+            with self._recon_results_lock:
+                self._last_reconcile_results = copy.deepcopy(results)
             return results
         snap = self._ident()
         with self.state.lock:
             halted_after_ident = self._halted
             data = copy.deepcopy(self.state.data)
         if halted_after_ident:
-            # R43: 同定取得中にコミット結果不明。未確認状態で
-            # 計画を立てず、確定状態を確認した上で次回照合へ。
             confirmed_state = self._ensure_state_confirmed()
             data = self._state_snapshot()
-            executor_ids = list(self.registry) + [
-                eid for eid in data["applied"]
-                if eid not in self.registry]
             results = {eid: {
                 "status": "pending" if confirmed_state else "unknown",
                 "ops": 0, "done": 0, "failed": 0, "skipped": 0,
                 "check": "stale_plan" if confirmed_state else "halted",
-                "confirmed": False} for eid in executor_ids}
-            self._last_reconcile_results = copy.deepcopy(results)
+                "confirmed": False, "units_observed": 0,
+                "unknown_units": []}
+                for eid in self._executor_ids(data)}
+            with self._recon_results_lock:
+                self._last_reconcile_results = copy.deepcopy(results)
             if confirmed_state:
-                self._recon_wake.set()
+                self._wake_reconcile()
             self._flush_notifications()
             return results
-        executor_ids = list(self.registry) + [
-            eid for eid in data["applied"] if eid not in self.registry]
         results = {}
-        for index, eid in enumerate(executor_ids):
-            if self._halted:
-                # R33: 前の executor の照合中に結果不明になった。
-                # 再読込できても計画の前提が変わっているため、この
-                # 回は残りを pending/unknown として次回へ回す。
-                confirmed_state = self._ensure_state_confirmed()
-                for rest in executor_ids[index:]:
-                    results[rest] = {
-                        "status": "pending" if confirmed_state
-                        else "unknown",
-                        "ops": 0, "done": 0, "failed": 0,
-                        "skipped": 0,
-                        "check": "halted" if not confirmed_state
-                        else "stale_plan",
-                        "confirmed": False}
-                if confirmed_state:
-                    self._recon_wake.set()
-                break
-            cfg = self.registry.get(eid)
-            applied_entry = copy.deepcopy(
-                data["applied"].get(eid) or
-                {"command": (cfg or {}).get("command"), "targets": {}})
-            if cfg and cfg.get("command"):
-                applied_entry["command"] = cfg["command"]
-            cache = applied_entry.setdefault("targets", {})
-            desired = self._desired_targets(data, eid, snap)
-            plan_fingerprint = self._command_fingerprint(data, eid)
-            plan_desired = {k: v["expires_at"]
-                            for k, v in desired.items()}
-            # actual の確認。check 不可なら applied キャッシュを
-            # 既知の管理対象として使い、未知の対象は消さない（D04）。
-            check = self.runner.check(
-                eid, command_override=applied_entry.get("command"))
-            unknown = check["status"] != "ok"
-            partial_actual = {}
-            if not unknown:
-                actual = {(t["type"], t["value"]): t
-                          for t in check["targets"]}
-                # 片側のみ適用（Pi-hole ペアの partial 等）: desired
-                # なら再 ban で修復し、desired でなければ release する
-                # （R05）。完全適用とは数えない。
-                partial_actual = {(t["type"], t["value"]): t
-                                  for t in check.get(
-                                      "partial_targets", [])}
-                # キャッシュを実状態へ同期（期限は既知分を保持）。
-                # 部分適用も実際の執行状態なので status: partial
-                # として残す（R25）。消してしまうと解除失敗や
-                # check 失敗が重なった時に解除対象を特定できない。
-                new_cache = {}
-                for key, t in actual.items():
-                    k = "%s:%s" % key
-                    prev = cache.get(k, {})
-                    new_cache[k] = {
-                        "expires_at": t.get("expires_at")
-                        or prev.get("expires_at"),
-                        "command_expires_at":
-                        prev.get("command_expires_at"),
-                        "status": "ok"}
-                for key, t in partial_actual.items():
-                    if key in actual:
-                        continue
-                    k = "%s:%s" % key
-                    prev = cache.get(k, {})
-                    new_cache[k] = {
-                        "expires_at": t.get("expires_at")
-                        or prev.get("expires_at"),
-                        "command_expires_at":
-                        prev.get("command_expires_at"),
-                        "status": "partial"}
-                # 非適用の記録は実状態に現れない。落とすと毎周期
-                # 再投入を試みるため、既知分は保持する。
-                for k, prev in cache.items():
-                    if k not in new_cache and \
-                            prev.get("status") == "not_applicable":
-                        new_cache[k] = prev
-                cache = new_cache
-                applied_entry["targets"] = cache
-            else:
-                actual = {}
-                for k, v in cache.items():
-                    ttype, _, value = k.partition(":")
-                    actual[(ttype, value)] = {
-                        "type": ttype, "value": value,
-                        "expires_at": v.get("expires_at")}
-            # 操作列: 解除を先に（期限切れ・人間の解除を優先）
-            ops = []
-            for key in sorted((set(actual) | set(partial_actual))
-                              - set(desired)):
-                ops.append(("release", key, None))
-            for key in sorted(desired):
-                want = desired[key]
-                k = "%s:%s" % key
-                cached = cache.get(k, {})
-                if key not in actual:
-                    if cached.get("status") == "not_applicable" \
-                            and cached.get("expires_at") == \
-                            want["expires_at"]:
-                        continue
-                    ops.append(("ban", key, want))
-                elif cached.get("command_expires_at") is not None and \
-                        cached["command_expires_at"] != want["expires_at"]:
-                    # 命令期限の変更は差が小さくても必ず反映する（R09）。
-                    ops.append(("ban", key, want))
-                elif actual[key].get("expires_at") is not None and \
-                        abs(actual[key]["expires_at"]
-                            - want["expires_at"]) > 5:
-                    # R26: 読み戻した実際の timeout がずれていれば修復。
-                    ops.append(("ban", key, want))
-            # 確認不能を applied と返さない（R06）。
-            if check["status"] == "failed":
-                status = "partial"
-            elif unknown:
-                status = "operated_unconfirmed"
-            else:
-                status = "applied"
-            done = failed = skipped = 0
-            halted_midway = False
-            for op, key, want in ops:
-                if self._stop.is_set():
-                    status = "partial"
-                    break
-                # R33: 外部操作直前にも確定状態を確認する。結果
-                # 不明（再読込で確認できた場合も計画の前提が変わる）
-                # なら新規操作を開始せず、次回照合へ回す。進行中
-                # だった I/O の完了結果は命令へ逆流させない。
-                was_halted = self._halted
-                if was_halted or not self._ensure_state_confirmed():
-                    halted_midway = True
-                    break
-                ttype, value = key
-                k = "%s:%s" % key
-                # 外部操作直前に最新の desired を再確認する（BAN・
-                # RELEASE 両方）。期限切れ・保護判明・解除済みの
-                # 古い BAN を開始せず、新しい BAN が受理済みなら
-                # 古い解除計画を見直す。
-                # R43: 同定取得中にコミット結果不明になったら
-                # （latest=None）未確認状態で新規操作を開始せず
-                # 次回照合へ回す。
-                latest = self._latest_desired(eid)
-                if latest is None:
-                    halted_midway = True
-                    break
-                if op == "ban":
-                    current = latest.get(key)
-                    if current is None:
-                        skipped += 1
-                        continue
-                    # TTL は直前に残存時間を計算する。
-                    ttl = int(current["expires_at"] - now())
-                    if ttl <= 0:
-                        skipped += 1
-                        continue
-                    if self._halted:
-                        halted_midway = True
-                        break
-                    res = self.runner.operate(
-                        eid, "ban", ttype, value, ttl=ttl,
-                        ip_hint=current.get("ip_hint"),
-                        command_override=applied_entry.get("command"))
-                    if res["status"] == "ok":
-                        cache[k] = {"expires_at":
-                                    current["expires_at"],
-                                    "command_expires_at":
-                                    current["expires_at"],
-                                    "status": "ok"}
-                        done += 1
-                    elif res["status"] == "not_applicable":
-                        cache[k] = {"expires_at":
-                                    current["expires_at"],
-                                    "command_expires_at":
-                                    current["expires_at"],
-                                    "status": "not_applicable"}
-                        done += 1
-                    else:
-                        failed += 1
-                        self.log.write("reconcile_ban_failed",
-                                       executor=eid, target=k,
-                                       error=res.get("error"))
-                else:
-                    if key in latest:
-                        skipped += 1
-                        continue
-                    if self._halted:
-                        halted_midway = True
-                        break
-                    res = self.runner.operate(
-                        eid, "release", ttype, value,
-                        command_override=applied_entry.get("command"))
-                    if res["status"] in ("ok", "not_applicable"):
-                        cache.pop(k, None)
-                        done += 1
-                    else:
-                        failed += 1
-                        self.log.write("reconcile_release_failed",
-                                       executor=eid, target=k,
-                                       error=res.get("error"))
-            # R33/R36: 照合中の命令変更・結果不明で計画が陳腐化
-            # したら confirmed=False（pending/unknown）とし、最新
-            # 命令が未適用のまま「適用済み」と言わない。次回照合で
-            # 収束したら confirmed=True になる。
-            # R43: ここでも同定取得後に確定状態を確認する。
-            # R44: 確認結果が対応する命令集合（fingerprint と
-            # desired）を _basis として保持し、公開時に現在の
-            # 命令と再照合する。
-            was_halted = halted_midway or self._halted
-            snap_latest = self._ident()
-            with self.state.lock:
-                halted_after_ident = self._halted
-            was_halted = was_halted or halted_after_ident
-            state_confirmed = self._ensure_state_confirmed()
-            stale_plan = was_halted
-            basis = None
-            if state_confirmed:
-                latest_data = self._state_snapshot()
-                latest_desired = self._desired_targets(
-                    latest_data, eid, snap_latest)
-                basis = (self._command_fingerprint(latest_data, eid),
-                         self._desired_basis(latest_desired))
-                stale_plan = stale_plan or \
-                    basis[0] != plan_fingerprint or \
-                    {k: v["expires_at"]
-                     for k, v in latest_desired.items()} \
-                    != plan_desired
-            if failed:
-                status = "partial" if done else "failed"
-            elif not state_confirmed:
-                status = "unknown"
-            elif stale_plan:
-                # 物理操作の一部は済んでいても最新命令は未確認。
-                status = "pending" if status == "applied" else status
-            elif status in ("applied", "operated_unconfirmed") \
-                    and ops and done + skipped < len(ops):
-                status = "partial"
-            results[eid] = {"status": status, "ops": len(ops),
-                            "done": done, "failed": failed,
-                            "skipped": skipped,
-                            "check": check["status"],
-                            "confirmed": status == "applied"
-                            and not stale_plan and state_confirmed,
-                            "_basis": basis}
-            # applied はキャッシュ。最新（確定）状態へ applied のみ
-            # マージし、命令へ逆流させない。保存失敗（コミット結果
-            # 不明含む）時は未確認として次回 check で収束させる。
-            if not self._persist_applied(eid, applied_entry):
-                self.log.write("applied_save_failed", executor=eid)
-                results[eid]["confirmed"] = False
-                if results[eid]["status"] == "applied":
-                    results[eid]["status"] = "pending"
-                status = results[eid]["status"]
-                if self._halted:
-                    for rest in executor_ids[index + 1:]:
-                        results.setdefault(rest, {
-                            "status": "unknown", "ops": 0, "done": 0,
-                            "failed": 0, "skipped": 0,
-                            "check": "halted", "confirmed": False})
-                    self._notify_reconcile_transition(eid, status)
-                    break
-            elif stale_plan and state_confirmed:
-                # 陳腐化した分は次回照合で収束させる（周期待ちに
-                # しない。命令保存時の起床と重なっても問題ない）。
-                self._recon_wake.set()
-            self._notify_reconcile_transition(eid, status)
-        # R44: 後続 executor の照合中・applied 保存中に命令が
-        # 変わっていたら、先行 executor の旧 confirmed を公開
-        # しない。内部保持は根拠付きのままにし、status 取得時
-        # にも現在の命令と再照合する。
+        threads = []
+        for eid in self._executor_ids(data):
+            def run(eid=eid):
+                try:
+                    results[eid] = self._reconcile_executor(
+                        eid, copy.deepcopy(data), snap)
+                except Exception as e:
+                    self.log.write("reconcile_executor_error",
+                                   executor=eid, error=str(e)[:200])
+                    results[eid] = {
+                        "status": "failed", "ops": 0, "done": 0,
+                        "failed": 1, "skipped": 0, "check": "error",
+                        "confirmed": False, "units_observed": 0,
+                        "unknown_units": []}
+            t = threading.Thread(target=run, daemon=True,
+                                 name="activeban-recon-%s" % eid)
+            threads.append(t)
+            t.start()
+        for t in threads:
+            t.join()
+        for eid, result in results.items():
+            self._notify_reconcile_transition(eid, result["status"])
         self._ident()
         with self.state.lock:
             published = self._revalidate_reconcile_results(
                 results, copy.deepcopy(self.state.data),
                 self._ident_cached())
-            self._last_reconcile_results = copy.deepcopy(results)
+            with self._recon_results_lock:
+                self._last_reconcile_results = copy.deepcopy(results)
         self._flush_notifications()
         return published
 
+    def _reconcile_executor(self, eid, data, snap):
+        """1 executor 分の Unit 照合。同一 executor は直列化する。
+
+        計画（Unit×対象）:
+          desired有・absent/非有効        -> BAN
+          desired有・present・自己・期限不一致 -> BAN（期限更新）
+          desired有・present・外部          -> 静観（F12）
+          desired無・present・自己          -> RELEASE
+          desired無・present・外部          -> 触れない
+          unknown/消失Unit                 -> 操作なし、記録保持
+        Applied 記録の削除は RELEASE 成功・absent 観測のみ（F30）。
+        not_applicable は永続記録を作らない（対象種別は policy の
+        target_type で決まるため通常は発生せず、発生時は失敗として
+        見える形で次周期再判定する）。
+        """
+        with self._recon_lock(eid):
+            return self._reconcile_executor_locked(eid, data, snap)
+
+    def _reconcile_executor_locked(self, eid, data, snap):
+        cfg = self.registry.get(eid)
+        entry = copy.deepcopy(data["applied"].get(eid) or
+                              {"command": (cfg or {}).get("command"),
+                               "units": {}})
+        if cfg and cfg.get("command"):
+            entry["command"] = cfg["command"]
+        if cfg:
+            entry["timeout_seconds"] = cfg["timeout_seconds"]
+        units_applied = entry.setdefault("units", {})
+        timeout = entry.get("timeout_seconds")
+        desired = self._desired_targets(data, eid, snap)
+        plan_fingerprint = self._command_fingerprint(data, eid)
+        plan_desired = {k: v["expires_at"] for k, v in desired.items()}
+
+        check = self.runner.check(
+            eid, timeout=timeout,
+            command_override=entry.get("command"))
+        observed = check["units"]  # unit -> {success, targets|None}
+        observed_ok = {u: rec["targets"] for u, rec in observed.items()
+                       if rec["success"]}
+        unknown_units = sorted(
+            {u for u, rec in observed.items() if not rec["success"]}
+            | {u for u in units_applied if u not in observed})
+        check_ok = check["status"] == "ok" and bool(observed_ok) \
+            and not unknown_units
+
+        done = failed = skipped = ops = 0
+        halted_midway = False
+        persist_failed = False
+
+        def persist():
+            nonlocal persist_failed
+            # 解除責任が無い entry は残さない（command 複写は
+            # 記録がある間だけ意味を持つ）。
+            has_records = any(u.get("targets")
+                              for u in units_applied.values())
+            ok = self._persist_applied(
+                eid, entry if has_records else None)
+            if not ok:
+                persist_failed = True
+                self.log.write("applied_save_failed", executor=eid)
+            return ok
+
+        # 失効処理: 観測成功 Unit で absent の自己記録を削除する。
+        # 保存に失敗したらこの executor の操作を行わない（古い所有
+        # 記録を残したまま再 BAN すると、外部 BAN を自分のものと
+        # して解除しかねない）。
+        expired = False
+        for unit, targets in observed_ok.items():
+            urec = units_applied.get(unit)
+            if not urec:
+                continue
+            for tkey in list(urec["targets"]):
+                ttype, _, value = tkey.partition(":")
+                if (ttype, value) not in targets:
+                    del urec["targets"][tkey]
+                    expired = True
+            if not urec["targets"]:
+                del units_applied[unit]
+        if expired and not persist():
+            return self._recon_result(
+                eid, "unknown", ops, done, failed, skipped, check,
+                observed_ok, unknown_units, plan_fingerprint,
+                plan_desired, snap, confirmed=False)
+
+        # 計画: (op, key) -> [unit]
+        plan = {}
+        for unit, targets in observed_ok.items():
+            applied_targets = units_applied.get(unit, {}).get(
+                "targets", {})
+            for key, want in desired.items():
+                tkey = "%s:%s" % key
+                obs = targets.get(key)
+                if obs is None or not obs["effective"]:
+                    plan.setdefault(("ban", key), []).append(unit)
+                elif tkey in applied_targets:
+                    if applied_targets[tkey]["command_expires_at"] \
+                            != want["expires_at"]:
+                        plan.setdefault(("ban", key), []).append(unit)
+                    elif obs.get("expires_at") is not None and abs(
+                            obs["expires_at"] - want["expires_at"]) > 5:
+                        # R26: 読み戻した物理期限のずれを修復する。
+                        plan.setdefault(("ban", key), []).append(unit)
+                # 外部 BAN は静観する（期限不明でも F36 の割り切り）。
+            for tkey in applied_targets:
+                ttype, _, value = tkey.partition(":")
+                key = (ttype, value)
+                if key not in desired and key in targets:
+                    plan.setdefault(("release", key), []).append(unit)
+        ops = sum(len(v) for v in plan.values())
+
+        # RELEASE 群 -> BAN 群。対象ごとに1回、Unit リストで呼ぶ。
+        ordered = sorted(plan.items(),
+                         key=lambda kv: (kv[0][0] != "release",
+                                         kv[0][1]))
+        for (op, key), units in ordered:
+            if self._stop.is_set() or persist_failed:
+                failed += len(units)
+                continue
+            was_halted = self._halted
+            if was_halted or not self._ensure_state_confirmed():
+                halted_midway = True
+                skipped += len(units)
+                continue
+            latest = self._latest_desired(eid)
+            if latest is None:
+                halted_midway = True
+                skipped += len(units)
+                continue
+            ttype, value = key
+            tkey = "%s:%s" % key
+            if op == "ban":
+                current = latest.get(key)
+                if current is None:
+                    skipped += len(units)
+                    continue
+                ttl = int(current["expires_at"] - now())
+                if ttl <= 0:
+                    skipped += len(units)
+                    continue
+                if self._halted:
+                    halted_midway = True
+                    skipped += len(units)
+                    continue
+                res = self.runner.operate(
+                    eid, "ban", ttype, value, units, ttl=ttl,
+                    timeout=timeout,
+                    command_override=entry.get("command"))
+                changed = False
+                for unit in units:
+                    if res["results"].get(unit):
+                        units_applied.setdefault(
+                            unit, {"targets": {}})["targets"][tkey] = {
+                            "command_expires_at":
+                                current["expires_at"],
+                            "applied_at": now()}
+                        # 観測モデルへ反映（confirmed 判定用）。
+                        observed_ok[unit][key] = {
+                            "type": ttype, "value": value,
+                            "expires_at": current["expires_at"],
+                            "effective": True}
+                        done += 1
+                        changed = True
+                    else:
+                        failed += 1
+                        self.log.write(
+                            "reconcile_ban_failed", executor=eid,
+                            unit=unit, target=tkey,
+                            error=res.get("error"))
+                if changed:
+                    persist()
+            else:
+                if key in latest:
+                    skipped += len(units)
+                    continue
+                if self._halted:
+                    halted_midway = True
+                    skipped += len(units)
+                    continue
+                res = self.runner.operate(
+                    eid, "release", ttype, value, units,
+                    timeout=timeout,
+                    command_override=entry.get("command"))
+                changed = False
+                for unit in units:
+                    if res["results"].get(unit):
+                        urec = units_applied.get(unit)
+                        if urec and tkey in urec["targets"]:
+                            del urec["targets"][tkey]
+                            if not urec["targets"]:
+                                del units_applied[unit]
+                        observed_ok[unit].pop(key, None)
+                        done += 1
+                        changed = True
+                    else:
+                        failed += 1
+                        self.log.write(
+                            "reconcile_release_failed", executor=eid,
+                            unit=unit, target=tkey,
+                            error=res.get("error"))
+                if changed:
+                    # F38: 確認済み RELEASE 結果を捨てない。保存
+                    # 失敗時は persist_failed で後続操作を止め、
+                    # 次周期 CHECK の absent 観測で収束させる。
+                    persist()
+
+        # confirmed 判定（F29/F34/F36）: CHECK 全体 ok、観測 Unit
+        # 1件以上、全 desired が全観測 Unit で有効に present、
+        # 自己記録の論理期限が desired と一致、desired 外の自己
+        # 記録が残っていない、操作失敗・保存失敗・陳腐化なし。
+        confirmed = check_ok and not failed and not persist_failed \
+            and not halted_midway
+        if confirmed:
+            for key, want in desired.items():
+                tkey = "%s:%s" % key
+                for unit, targets in observed_ok.items():
+                    obs = targets.get(key)
+                    if obs is None or not obs["effective"]:
+                        confirmed = False
+                        break
+                    rec = units_applied.get(unit, {}).get(
+                        "targets", {}).get(tkey)
+                    if rec is not None and \
+                            rec["command_expires_at"] \
+                            != want["expires_at"]:
+                        confirmed = False
+                        break
+                if not confirmed:
+                    break
+        if confirmed:
+            for unit, urec in units_applied.items():
+                if unit not in observed_ok:
+                    confirmed = False
+                    break
+                for tkey in urec["targets"]:
+                    ttype, _, value = tkey.partition(":")
+                    if (ttype, value) not in desired:
+                        confirmed = False
+                        break
+        if confirmed:
+            status = "applied"
+        elif failed:
+            status = "partial" if done or check_ok else "failed"
+        elif not check_ok:
+            status = "failed" if check["status"] == "failed" \
+                else "unknown"
+        elif persist_failed or halted_midway:
+            status = "pending"
+        else:
+            status = "pending"
+        result = self._recon_result(
+            eid, status, ops, done, failed, skipped, check,
+            observed_ok, unknown_units, plan_fingerprint,
+            plan_desired, snap, confirmed=confirmed)
+        if result["confirmed"] != confirmed:
+            result["status"] = "pending" \
+                if result["status"] == "applied" else result["status"]
+        if not result["confirmed"] and result.get("_stale"):
+            self._wake_reconcile()
+        return result
+
+    def _recon_result(self, eid, status, ops, done, failed, skipped,
+                      check, observed_ok, unknown_units,
+                      plan_fingerprint, plan_desired, snap,
+                      confirmed):
+        """陳腐化（R36/R43/R44）判定込みの結果を組み立てる。"""
+        snap_latest = self._ident()
+        with self.state.lock:
+            halted_after_ident = self._halted
+        state_confirmed = self._ensure_state_confirmed()
+        stale = halted_after_ident or not state_confirmed
+        basis = None
+        if state_confirmed:
+            latest_data = self._state_snapshot()
+            latest_desired = self._desired_targets(
+                latest_data, eid, snap_latest)
+            basis = (self._command_fingerprint(latest_data, eid),
+                     self._desired_basis(latest_desired))
+            stale = stale or basis[0] != plan_fingerprint or \
+                {k: v["expires_at"]
+                 for k, v in latest_desired.items()} != plan_desired
+        if stale:
+            confirmed = False
+            if status == "applied":
+                status = "pending" if state_confirmed else "unknown"
+        return {"status": status, "ops": ops, "done": done,
+                "failed": failed, "skipped": skipped,
+                "check": check["status"], "confirmed": confirmed,
+                "units_observed": len(observed_ok),
+                "unknown_units": unknown_units,
+                "_basis": basis, "_stale": stale}
+
     def _notify_reconcile_transition(self, executor_id, status):
-        """部分失敗と復旧を通知する（遷移時のみ。毎周期は送らない）。
-        operated_unconfirmed（legacy 等の確認不能）は通常状態として
-        通知しない。"""
-        prev = self._recon_status.get(executor_id)
-        self._recon_status[executor_id] = status
+        """部分失敗と復旧を通知する（遷移時のみ。毎周期は送らない）。"""
+        with self._recon_results_lock:
+            prev = self._recon_status.get(executor_id)
+            self._recon_status[executor_id] = status
         bad = status in ("partial", "failed")
         was_bad = prev in ("partial", "failed")
         if bad and not was_bad:
@@ -2192,51 +3176,48 @@ class Daemon:
     # --- ワーカー（Tick / Reconcile スレッド） ---
 
     def start_workers(self):
-        """Tick と Reconcile を起動する。Reconcile は起動直後に
-        全体照合し、以後は独立周期＋保存成功時の早期起床で照合する。
-        Tick の初回整理（許可喪失取消等）を待ってから照合を始める。"""
+        """Tick / 通知 / Reconcile 監督スレッドを起動する。
+        Reconcile は executor 別スレッドで並行に照合し、同一
+        executor は直列化する。Tick の初回整理を待ってから照合を
+        始める。"""
         with self._worker_lock:
             self._stop.clear()
-            if "tick" not in self._threads \
-                    or not self._threads["tick"].is_alive():
-                t = threading.Thread(target=self._tick_loop,
-                                     name="activeban-tick",
-                                     daemon=True)
-                self._threads["tick"] = t
-                t.start()
-            if "notify" not in self._threads \
-                    or not self._threads["notify"].is_alive():
-                t = threading.Thread(target=self._notify_loop,
-                                     name="activeban-notify",
-                                     daemon=True)
-                self._threads["notify"] = t
-                t.start()
-            if "reconcile" not in self._threads \
-                    or not self._threads["reconcile"].is_alive():
-                t = threading.Thread(target=self._reconcile_loop,
-                                     name="activeban-reconcile",
-                                     daemon=True)
-                self._threads["reconcile"] = t
-                t.start()
+            for name, target in (("tick", self._tick_loop),
+                                 ("notify", self._notify_loop),
+                                 ("reconcile", self._reconcile_loop)):
+                if name not in self._threads \
+                        or not self._threads[name].is_alive():
+                    t = threading.Thread(
+                        target=target, name="activeban-" + name,
+                        daemon=True)
+                    self._threads[name] = t
+                    t.start()
 
     def stop_workers(self, timeout=None):
         self._stop.set()
-        self._recon_wake.set()
+        self._wake_reconcile()
         self._notify_event.set()
         if timeout is None:
             timeout = self.runner.timeout + 10
         deadline = time.monotonic() + timeout
-        for name, t in list(self._threads.items()):
+        threads = list(self._threads.values()) + \
+            list(self._recon_threads.values())
+        for t in threads:
             t.join(max(0.0, deadline - time.monotonic()))
             if t.is_alive():
-                self.log.write("worker_stop_timeout", worker=name)
+                self.log.write("worker_stop_timeout",
+                               worker=t.name)
 
     def worker_status(self):
-        return {name: t.is_alive()
-                for name, t in self._threads.items()}
+        status = {name: t.is_alive()
+                  for name, t in self._threads.items()}
+        for eid, t in self._recon_threads.items():
+            status["reconcile-" + eid] = t.is_alive()
+        return status
 
     def supervise_workers(self):
-        """worker 生存監視: 死んでいたら異常ログを残して再起動する。"""
+        """worker 生存監視: 死んでいたら異常ログを残して再起動する。
+        executor 別スレッドは監督スレッドが再起動する。"""
         if self._stop.is_set() or not self._threads:
             return
         dead = [name for name, t in self._threads.items()
@@ -2265,18 +3246,50 @@ class Daemon:
             self._stop.wait(max(0.05, wait))
 
     def _reconcile_loop(self):
-        # 起動直後の全体照合。Tick 初回整理の完了を待つ（上限付き）。
+        """監督スレッド: registry ∪ applied 退役 executor ごとに
+        照合スレッドを維持する。"""
         self._tick_ready.wait(timeout=30)
         while not self._stop.is_set():
-            self._recon_wake.clear()
+            data = self._state_snapshot()
+            for eid in self._executor_ids(data):
+                t = self._recon_threads.get(eid)
+                if t is None or not t.is_alive():
+                    if t is not None:
+                        self.log.write("worker_dead_restarting",
+                                       worker="reconcile-" + eid)
+                    self._recon_wakes.setdefault(
+                        eid, threading.Event()).set()
+                    t = threading.Thread(
+                        target=self._reconcile_executor_loop,
+                        args=(eid,), daemon=True,
+                        name="activeban-recon-" + eid)
+                    t.start()
+                    self._recon_threads[eid] = t
+            self._stop.wait(timeout=1.0)
+
+    def _reconcile_executor_loop(self, eid):
+        wake = self._recon_wakes.setdefault(eid, threading.Event())
+        while not self._stop.is_set():
+            wake.clear()
             try:
-                self.reconcile_once()
+                if self._ensure_state_confirmed():
+                    snap = self._ident()
+                    with self.state.lock:
+                        halted = self._halted
+                        data = copy.deepcopy(self.state.data)
+                    if not halted:
+                        result = self._reconcile_executor(
+                            eid, data, snap)
+                        with self._recon_results_lock:
+                            self._last_reconcile_results[eid] = \
+                                copy.deepcopy(result)
+                        self._notify_reconcile_transition(
+                            eid, result["status"])
+                        self._flush_notifications()
             except Exception as e:
                 self.log.write("reconcile_worker_error",
-                               error=str(e)[:200])
-            # 周期照合は早期起床で置き換えない: wake が無ければ
-            # reconcile_interval 後に全体照合する。
-            self._recon_wake.wait(timeout=self.reconcile_interval)
+                               executor=eid, error=str(e)[:200])
+            wake.wait(timeout=self.reconcile_interval)
 
     # --- 許可喪失の取消・対象更新・暫定合流（tick 内） ---
 
@@ -2286,13 +3299,26 @@ class Daemon:
         state.lock 内で永続化のみ行い、物理解除は Reconcile へ委ねる。"""
         data = self._candidate()
         removed = []
+        removed_recs = {}
         for mac in list(data["bans"]):
+            # R71: executor 設定変更等で保持命令が取消されても
+            # 残存機械命令の欠落保留を維持する。
+            incomplete_flag = self._incomplete_flag_value(data, mac)
             for eid in list(data["bans"][mac]):
                 if not self.permitted(eid, mac):
-                    del data["bans"][mac][eid]
+                    removed_recs.setdefault(mac, {})[eid] = \
+                        data["bans"][mac].pop(eid)
                     removed.append((mac, eid))
             if not data["bans"][mac]:
                 del data["bans"][mac]
+            elif mac in removed_recs:
+                self._propagate_incomplete(data, mac,
+                                           flag=incomplete_flag)
+        for mac, recs in removed_recs.items():
+            # 保護・executor 設定変更による取消で強制 KEEP は命令と
+            # 共に消滅し、付随観測は相関適格外になる。
+            self._release_observation_cleanup(data, mac, recs,
+                                              "revoked")
         # 暫定命令も取消対象（R04）。nft-wan 無効化・静的保護追加等で
         # 明示的に許可を失ったら取り消し、再許可で復活させない。
         # target_all=false 自体は暫定 BAN の取消理由にしない
@@ -2378,14 +3404,10 @@ class Daemon:
                                    ip=rec["ip"], mac=mac)
                     continue
             # 暫定命令の REPORT（detector_id 含む）を合流先へ引き継ぐ。
-            # 旧暫定レコードに reports が無ければ検知器不明として残す。
-            prov_reports = rec.get("reports") or [{
-                "ts": rec.get("banned_at", now()), "detector_id": None,
-                "trigger": rec.get("trigger", ""),
-                "trigger_class": rec.get("trigger_class", "normal"),
-                "reason": rec.get("reason", ""),
-                "evidence": self._clean_evidence(
-                    rec.get("evidence", {}))}]
+            prov_reports = rec["reports"]
+            # R71: 合流先の既存保持命令が期限切れ破棄・人間
+            # 引継ぎで消える前に欠落フラグを捕捉する。
+            incomplete_flag = self._incomplete_flag_value(data, mac)
             cmds = data["bans"].setdefault(mac, {})
             existing = cmds.get("nft-wan")
             if existing and existing["expires_at"] <= now():
@@ -2471,6 +3493,11 @@ class Daemon:
                     "seq": rec.get("seq", 0),
                     "targets": self._targets_for(
                         "nft-wan", mac, rec["ip"], snap)}
+            # R71: 合流で生まれた／残った機械命令へ欠落フラグを
+            # 引き継ぐ（通常 BAN 生成と共通処理）。合流自体は
+            # 新規 BAN・TTL 延長の根拠にしない。
+            self._propagate_incomplete(data, mac,
+                                       flag=incomplete_flag)
             # R42: 重複だけの合流では history（参考情報）も
             # 変えない。合流自体はログに残る。
             if merge_material_changed:
@@ -2529,6 +3556,9 @@ class Daemon:
                     "applied": data["applied"],
                     "cooldowns": data["cooldowns"],
                     "holds": data["holds"],
+                    "observations": data.get("observations", {}),
+                    "observation_incomplete": data.get(
+                        "observation_incomplete", {}),
                     "history": data["history"],
                     "workers": self.worker_status(),
                     # R44: 現在の命令と一致しない旧 confirmed は
@@ -2554,6 +3584,10 @@ class Daemon:
                             self._verification_hold_reason(rec)
                         entry["history"] = list(
                             data["history"].get(mac, []))
+                        # 統合判定材料: 同一 MAC の観測一覧。適格性
+                        # （eligible）で現在の根拠と履歴を区別する。
+                        entry["observations"] = list(
+                            data.get("observations", {}).get(mac, []))
                         pend.append(entry)
             return {"ok": True, "pending": pend}
         if cmd in ("report", "ban"):
@@ -2623,13 +3657,82 @@ class Daemon:
         return {"ok": False, "error": f"unknown cmd {cmd}"}
 
     def _requested_executors(self, msg):
-        if msg.get("executors") is not None:
-            return msg["executors"]
-        if msg.get("executor") is not None:
-            return [msg["executor"]]
-        return None
+        return msg.get("executors")
 
     def _cmd_ban(self, role, msg, cmd, detector_id=None):
+        """report_id 再送識別の入口（R59）。
+
+        認証済み detector＋report_id を有限期間保持し、観測削除
+        後や IP 帰属変化後（別 MAC への再割当含む）でも再送を
+        新規検知として扱わない。重複では観測・TTL・gen・通知を
+        更新しない。"""
+        report_id = msg.get("report_id") \
+            if role == "machine" and cmd == "report" else None
+        if report_id is not None and (
+                not isinstance(report_id, str)
+                or not report_id or len(report_id) > 128):
+            return {"ok": False, "error": "bad report_id"}
+        if report_id and detector_id:
+            prev = self._find_report_id(self.state.data, detector_id,
+                                        report_id)
+            if prev is not None:
+                self.log.write("report_duplicate",
+                               detector_id=detector_id,
+                               accepted=prev.get("accepted"))
+                # R66: 元の結果を混同しない。重複は確定応答で
+                # 再試行対象ではないが、元の拒否は成功ではない。
+                return {"ok": bool(prev.get("ok")),
+                        "result": "duplicate", "duplicate": True,
+                        "original_ok": bool(prev.get("ok")),
+                        "original_result": prev.get("accepted"),
+                        "retryable": False, "accepted": []}
+        res = self._cmd_ban_inner(role, msg, cmd,
+                                  detector_id=detector_id)
+        if report_id and detector_id and not self._find_report_id(
+                self.state.data, detector_id, report_id):
+            error = str(res.get("error", ""))
+            # 入力検証エラーと保存失敗は再送で再試行できるよう
+            # 記録しない。それ以外の確定結果（拒否・未同定含む）
+            # は再送識別として残す。
+            if not res.get("retryable") and not error.startswith(
+                    ("bad ", "unknown executor",
+                     "state save failed")):
+                data = self._candidate()
+                self._record_report_id(
+                    data, detector_id, report_id,
+                    res.get("result") or error or "refused",
+                    bool(res.get("ok")))
+                if not self._commit(data):
+                    # R62/R66: 報告IDを確定できなければ再試行可能
+                    # として返す。同一ID再送は観測重複判定で
+                    # 二重検知にならない。
+                    self.log.write("report_id_record_failed",
+                                   detector_id=detector_id)
+                    return {"ok": False,
+                            "error": "state save failed; "
+                            "report_id not recorded",
+                            "retryable": True, "accepted": []}
+        return res
+
+    @staticmethod
+    def _save_failed_response():
+        """保存失敗は再試行可能（R62/R66）。報告IDを確定せず、
+        同一ID再送で観測を保存し直せる形で返す。"""
+        return {"ok": False,
+                "error": "state save failed; "
+                "observation not accepted",
+                "retryable": True, "accepted": []}
+
+    def _notify_unresolved(self, ip, name, trigger, reason, role):
+        """MAC 未同定で執行できない REPORT の通知・監査ログ
+        （R51）。provisional 拒否でも後段に到達しない分をここで
+        必ず残す。"""
+        self.log.write("report_unresolved", ip=ip, name=name,
+                       trigger=trigger, reason=reason, role=role)
+        self._notify(self.msg["unresolved"].format(
+            ip=ip, name=name, trigger=trigger, reason=reason))
+
+    def _cmd_ban_inner(self, role, msg, cmd, detector_id=None):
         device = msg.get("device") or {}
         if not isinstance(device, dict):
             device = {}
@@ -2672,6 +3775,10 @@ class Daemon:
                     return {"ok": False,
                             "error": "unknown executor(s): %s" % unknown}
                 if "nft-wan" not in requested:
+                    if cmd == "report" and role == "machine":
+                        self._notify_unresolved(
+                            ip, name, trigger,
+                            msg.get("reason", ""), role)
                     return {"ok": False, "result": "warn_only",
                             "error": "identity unresolved and "
                             "requested executors do not include "
@@ -2680,7 +3787,10 @@ class Daemon:
                 res = self._accept_provisional(
                     ip, role, msg.get("reason", ""), trigger, ttl,
                     msg.get("evidence"), reported_device,
-                    detector_id=detector_id)
+                    detector_id=detector_id,
+                    report_id=(msg.get("report_id")
+                               if role == "machine"
+                               and cmd == "report" else None))
                 if res is not None:
                     if res.get("result") == "banned" \
                             and role == "machine":
@@ -2689,6 +3799,13 @@ class Daemon:
                                 label="provisional [%s]" % ip, ip=ip,
                                 trigger=trigger,
                                 reason=msg.get("reason", "")))
+                    elif not res.get("ok") and cmd == "report" \
+                            and role == "machine":
+                        # R51: nft-wan 無効等の provisional 拒否でも
+                        # 未同定通知・監査ログを残す。
+                        self._notify_unresolved(
+                            ip, name, trigger,
+                            msg.get("reason", ""), role)
                     return res
                 # 同定できた: MAC 経路へ落とす
                 mac = self._ident_cached()["fresh"].get(
@@ -2696,39 +3813,108 @@ class Daemon:
                 reported_device["mac"] = mac
             if not mac:
                 if cmd == "report" and (ip or name):
-                    self.log.write("report_unresolved", ip=ip, name=name,
-                                   trigger=trigger,
-                                   reason=msg.get("reason", ""),
-                                   role=role)
-                    self._notify(
-                        self.msg["unresolved"].format(
-                            ip=ip, name=name, trigger=trigger,
-                            reason=msg.get("reason", "")))
+                    self._notify_unresolved(
+                        ip, name, trigger, msg.get("reason", ""),
+                        role)
                     return {"ok": False, "error": "identity "
                             "unresolved: no mac to enforce"}
                 return {"ok": False, "error": "bad mac"}
+        # 観測レコード（機械 REPORT のみ。人間 BAN は検知器報告では
+        # ない）。detector_id は認証済み UID 由来のみで、本文の
+        # 自己申告は採用しない。
+        observation = None
+        if role == "machine" and cmd == "report":
+            report_id = msg.get("report_id")
+            if report_id is not None and (
+                    not isinstance(report_id, str)
+                    or not report_id or len(report_id) > 128):
+                return {"ok": False, "error": "bad report_id"}
+            observation = {
+                "ts": now(), "detector_id": detector_id,
+                "trigger": trigger, "trigger_class": tclass,
+                "reason": msg.get("reason", ""),
+                "evidence": self._clean_evidence(msg.get("evidence")),
+                "ip": ip, "eligible": True}
+            if report_id:
+                observation["report_id"] = report_id
+                dup = self._find_duplicate_observation(
+                    self.state.data, mac, observation)
+                if dup is not None:
+                    # SSH 再送: 観測・TTL・gen・アラートを更新しない。
+                    self.log.write("report_duplicate", mac=mac,
+                                   detector_id=detector_id)
+                    dup_ok = dup.get("accepted") in \
+                        ("banned", "extended", "kept")
+                    return {"ok": dup_ok,
+                            "result": "duplicate", "duplicate": True,
+                            "original_ok": dup_ok,
+                            "original_result": dup.get("accepted"),
+                            "retryable": False, "accepted": []}
         if mac in self.protected:
             self.log.write("refuse_protected", mac=mac, role=role)
+            if observation is not None and not \
+                    self._record_observation_only(
+                        mac, observation, "refuse_protected",
+                        suppression="protected", name=name):
+                return self._save_failed_response()
             return {"ok": False, "error": "protected mac (do_not_block)"}
-        if role == "machine":
-            refusal = self._machine_refusal(mac, tclass)
-            if refusal:
-                return refusal
         try:
             executor_ids = self.allowed_executors(
                 mac, self._requested_executors(msg))
         except ValueError as e:
             return {"ok": False, "error": str(e)}
         if not executor_ids:
-            # 空集合は警告のみ（執行しない）。
+            # 空集合は警告のみ（執行しない）。観測は記録する。
             self.log.write("warn_no_permitted_executor", mac=mac,
                            role=role)
+            if observation is not None and not \
+                    self._record_observation_only(
+                        mac, observation,
+                        "warn_no_permitted_executor", name=name):
+                return self._save_failed_response()
             return {"ok": False, "result": "warn_only",
                     "error": "no permitted executor for this device"}
+        if role == "machine":
+            # 相関判定は REPORT 受理時。人間命令・人間解除由来の
+            # 抑制・HOLD は突破せず、相関による cooldown 突破は
+            # LLM 解除由来の抑制に限る。
+            correlation = self._correlation(
+                self.state.data, mac, observation) \
+                if observation is not None and \
+                self._find_duplicate_observation(
+                    self.state.data, mac, observation) is None \
+                else None
+            if mac in self.state.data.get("holds", {}):
+                refusal = self._machine_refusal(mac, tclass)
+                if observation is not None and not \
+                        self._record_observation_only(
+                            mac, observation, "refuse_hold",
+                            suppression="hold", name=name):
+                    return self._save_failed_response()
+                return refusal
+            blocking = self._blocking_cooldowns(
+                self.state.data, mac, tclass)
+            if blocking:
+                human_like = [(cls, rec) for cls, rec in blocking
+                              if self._cooldown_suppression(rec)
+                              != "llm"]
+                if human_like or not correlation:
+                    refusal = self._machine_refusal(mac, tclass)
+                    if observation is not None and not \
+                            self._record_observation_only(
+                                mac, observation, "refuse_cooldown",
+                                name=name):
+                        return self._save_failed_response()
+                    return refusal
+                self.log.write(
+                    "correlation_cooldown_breakthrough", mac=mac,
+                    detectors=correlation["detectors"],
+                    trigger_class=tclass)
         res = self._accept_ban(mac, executor_ids, role,
                                msg.get("reason", ""), trigger, ttl,
                                msg.get("evidence"), reported_device, ip,
-                               detector_id=detector_id)
+                               detector_id=detector_id,
+                               observation=observation)
         if res.get("result") == "banned" and role == "machine":
             self._notify(
                 self.msg["banned"].format(
@@ -2869,6 +4055,10 @@ class Daemon:
         # 人間解除と TTL 満了は従来どおり。
         for eid in targets:
             hold = self._verification_hold_reason(cmds[eid])
+            if hold == "forced_keep" and msg.get("verdict") == "keep":
+                # 強制 KEEP は自動解除の抑止であり、keep 確定は
+                # 妨げない。release は下の明示判定で拒否する。
+                continue
             if hold:
                 self.log.write("verdict_held", mac=mac, executor=eid,
                                hold=hold)
@@ -2876,6 +4066,16 @@ class Daemon:
                         "error": "verification held: " + hold,
                         "verification_hold": hold}
         verdict = msg.get("verdict")
+        if verdict == "release" and any(
+                cmds[eid].get("forced_keep") for eid in targets):
+            # 決定論相関 KEEP 中は LLM RELEASE を適用直前に拒否する
+            # （req/gen・権限照合と同じロック内。人間 RELEASE は
+            # この経路を通らないため妨げられない）。
+            self.log.write("verdict_release_refused_forced_keep",
+                           mac=mac, executors=targets)
+            return {"ok": False,
+                    "error": "verification held: forced_keep",
+                    "verification_hold": "forced_keep"}
         reason = msg.get("reason", "")
         history_based = bool(msg.get("history_based"))
         rep = cmds[targets[0]]
@@ -2944,15 +4144,48 @@ class Daemon:
                     return
                 # TTL 満了は命令削除（cooldown は付かない、既存規則）。
                 data = self._candidate()
+                # R52: observation_incomplete / correlation_alerts /
+                # report_ids / 命令側 ID 参照だけが変わった場合も
+                # 保存する。適格観測の欠落・欠落記録の新規発生は
+                # 既存機械命令の判断材料変化として gen を上げる
+                # （R48）。
+                def _obs_slice(d):
+                    return json.dumps(
+                        [d.get("observations", {}),
+                         d.get("observation_incomplete", {}),
+                         d.get("correlation_alerts", {}),
+                         d.get("report_ids", {}),
+                         {m: {e: [r.get("observation_ids"),
+                                  (r.get("forced_keep") or {}).get(
+                                      "observation_ids"),
+                                  r.get("observation_incomplete")]
+                              for e, r in cmds.items()}
+                          for m, cmds in d.get("bans", {}).items()}],
+                        sort_keys=True, default=str)
+                obs_before = _obs_slice(data)
+                # R61: prune が材料変化 MAC 全体の gen 同期まで
+                # 同一トランザクションで行う。
+                self._prune_observations(data)
+                obs_pruned = obs_before != _obs_slice(data)
                 expired = []
                 for mac in list(data["bans"]):
+                    # R71: prune 後の有効な欠落だけを、保持命令の
+                    # TTL 満了前に捕捉して残存機械命令へ伝播する
+                    # （保持期限切れの欠落は復活させない）。
+                    incomplete_flag = self._incomplete_flag_value(
+                        data, mac)
+                    mac_expired = False
                     for eid in list(data["bans"][mac]):
                         rec = data["bans"][mac][eid]
                         if rec["expires_at"] <= now():
                             expired.append((mac, eid, rec))
                             del data["bans"][mac][eid]
+                            mac_expired = True
                     if not data["bans"][mac]:
                         del data["bans"][mac]
+                    elif mac_expired:
+                        self._propagate_incomplete(
+                            data, mac, flag=incomplete_flag)
                 expired_prov = []
                 for pid in list(data["provisional"]):
                     if data["provisional"][pid]["expires_at"] <= now():
@@ -2962,7 +4195,16 @@ class Daemon:
                 # 解除累積（count）は分離する。until 経過は再 BAN を
                 # 許可するだけで、count は消さない。累積のリセットは
                 # 人間の unhold のみ。hold も期限では解除されない。
-                if expired or expired_prov:
+                if expired:
+                    # TTL 満了で強制 KEEP は命令と共に消滅し、付随
+                    # 観測は相関適格外になる（満了のみで再 BAN しない）。
+                    by_mac = {}
+                    for mac, eid, rec in expired:
+                        by_mac.setdefault(mac, {})[eid] = rec
+                    for mac, removed in by_mac.items():
+                        self._release_observation_cleanup(
+                            data, mac, removed, "ttl")
+                if expired or expired_prov or obs_pruned:
                     if self._commit(data):
                         notified = set()
                         for mac, eid, rec in expired:
@@ -3018,7 +4260,7 @@ def serve(policy):
     def _signal_stop(signum, _frame):
         daemon.log.write("daemon_signal_stop", signal=signum)
         daemon._stop.set()
-        daemon._recon_wake.set()
+        daemon._wake_reconcile()
 
     for sig in (signal.SIGTERM, signal.SIGINT):
         try:
@@ -3110,8 +4352,13 @@ def verify_system_prompt(lang):
         "ban episode, oldest first; each report carries the "
         "detector_id of the detector that submitted it; the "
         "top-level trigger is the first report's, reason and "
-        "evidence are the latest report's), history (past bans "
-        "and their outcomes for this device).\n"
+        "evidence are the latest report's), observations (every "
+        "detector observation recorded for this device, oldest "
+        "first; eligible=true observations are current grounds, "
+        "eligible=false observations were already released or "
+        "superseded and are history only, never current grounds), "
+        "history (past bans and their outcomes for this "
+        "device).\n"
         "Common rules. Detector-specific rules below supplement "
         "these common rules and never override them; if they "
         "conflict, the common rules win.\n"
@@ -3155,7 +4402,12 @@ def verify_system_prompt(lang):
         "suspicious report is enough to keep. If this ban was "
         "already verified once and an added report queued it "
         "again, state in the reason that the verdict reflects "
-        "the added report.\n"
+        "the added report. Eligible observations from different "
+        "detectors are independent grounds: release only if "
+        "every eligible observation is explained as benign. "
+        "Multiple observations may share one benign cause; "
+        "weigh that possibility, but an unexplained eligible "
+        "observation from any detector is enough to keep.\n"
         'Output JSON only: {"verdict": "release"|"keep", '
         '"reason": "...", "history_based": true|false} '
         "and write the reason field in " + reason_lang + ", concisely.")
@@ -3238,6 +4490,14 @@ def verification_hold_for_episode(recs, conf):
                 return "unknown_detector", None
             if detector_id not in detector_ids:
                 detector_ids.append(detector_id)
+        # 統合判定: 適格観測の検知器プロンプトも必要。欠落時は
+        # 既存方針どおり自動解除を保留する。
+        for obs in rec.get("observations") or []:
+            if not isinstance(obs, dict) or not obs.get("eligible", True):
+                continue
+            detector_id = obs.get("detector_id")
+            if detector_id and detector_id not in detector_ids:
+                detector_ids.append(detector_id)
     prompts, hold = load_detector_prompts(conf, detector_ids)
     if hold:
         return hold, None
@@ -3306,8 +4566,7 @@ def summarize_history(history):
     """履歴の集計はデーモン側で決定的に行う（LLM に数えさせない）。
 
     プロンプトの規則 4 は「同じ trigger パターンの繰り返し解除」を
-    前例として認めるので、解除は trigger 別にも数える。release 側に
-    trigger が無い旧形式の履歴は、直前の ban の trigger で補う。
+    前例として認めるので、解除は trigger 別にも数える。
     """
     counts = {"bans": 0, "reports": 0, "releases_by_human": 0,
               "releases_by_llm": 0, "keeps": 0}
@@ -3323,7 +4582,7 @@ def summarize_history(history):
                     {"bans": 0, "releases_by_human": 0,
                      "releases_by_llm": 0})["bans"] += 1
         elif h.get("event") == "release":
-            trig = h.get("trigger", "") or last_ban_trigger
+            trig = h.get("trigger", "")
             if h.get("by") == "human":
                 counts["releases_by_human"] += 1
                 if trig:
@@ -3366,11 +4625,23 @@ def _verification_material(rec):
                             report.get("evidence")])
         else:
             reports.append(report)
+    # R48: MAC 単位観測も検証材料。適格性・内容が変われば
+    # 同一 req/gen でも別材料として扱う（gen 更新と二重防御）。
+    observations = []
+    for obs in rec.get("observations") or []:
+        if isinstance(obs, dict):
+            observations.append(
+                [obs.get("id"), obs.get("detector_id"),
+                 obs.get("trigger"), obs.get("trigger_class"),
+                 obs.get("reason"), obs.get("evidence"),
+                 obs.get("eligible", True)])
+        else:
+            observations.append(obs)
     return json.dumps(
         [reports, rec.get("reports_truncated"),
          rec.get("verification_hold"), rec.get("trigger"),
          rec.get("reason"), rec.get("evidence"), rec.get("ip"),
-         rec.get("device")],
+         rec.get("device"), observations],
         sort_keys=True, ensure_ascii=False, default=str)
 
 
@@ -3451,6 +4722,7 @@ def verify_loop(once=False):
                 "trigger": rec["trigger"], "reason": rec["reason"],
                 "evidence": rec.get("evidence", {}),
                 "reports": rec.get("reports", []),
+                "observations": rec.get("observations", []),
                 "history": summarize_history(rec.get("history", []))}
             body = {"model": model,
                     "messages": [
@@ -3503,6 +4775,7 @@ def main():
     p.add_argument("--reason", default="")
     p.add_argument("--ttl", type=int)
     p.add_argument("--evidence")
+    p.add_argument("--report-id", dest="report_id")
     p.add_argument("--executor", action="append", dest="executors")
     p.add_argument("--json-stdin", action="store_true",
                    help="read the event as one JSON object from stdin")
@@ -3543,10 +4816,13 @@ def main():
                 msg["device"] = {"name": args.name}
             if args.evidence:
                 msg["evidence"] = json.loads(args.evidence)
+            if args.report_id:
+                msg["report_id"] = args.report_id
             if args.json_stdin:
                 ev = json.load(sys.stdin)
                 for k in ("mac", "ip", "trigger", "reason", "ttl",
-                          "evidence", "device", "executors", "executor"):
+                          "evidence", "device", "executors",
+                          "report_id"):
                     if ev.get(k) is not None:
                         msg[k] = ev[k]
     elif args.sub in ("release", "unhold", "reverify"):

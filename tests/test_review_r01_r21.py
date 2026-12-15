@@ -37,7 +37,8 @@ if op == "check":
         sys.exit(4)
     targets = [{"type": k.split(":")[0], "value": k.split(":", 1)[1],
                 "expires_at": v} for k, v in load().items()]
-    print(json.dumps({"status": "ok", "targets": targets}))
+    print(json.dumps({"status": "ok", "op": "check", "units": [
+        {"unit": "unit-1", "success": True, "targets": targets}]}))
     sys.exit(0)
 ttype, target = sys.argv[2], sys.argv[3]
 d = load()
@@ -47,7 +48,11 @@ if op == "ban":
 elif op == "release":
     d.pop(key, None)
 save(d)
-print(json.dumps({"status": "ok"}))
+units = json.loads(sys.argv[sys.argv.index("--units") + 1])
+print(json.dumps({"status": "ok", "op": op, "target_type": ttype,
+                  "target": target,
+                  "results": [{"unit": u, "success": True}
+                              for u in units]}))
 '''
 
 MAC = "AA:BB:CC:DD:EE:10"
@@ -68,7 +73,7 @@ def check(name, cond):
 
 def drive(d):
     """R29 harness: IPC/Tick only accept and persist; physical
-    enforcement belongs to the Reconcile thread. These legacy
+    enforcement belongs to the Reconcile thread. These
     assertions expect enforcement to have converged, so drive one
     reconcile pass after each handle/tick, simulating the reconcile
     thread waking promptly on the save notification. Real-thread
@@ -116,7 +121,8 @@ def make_daemon(tmp, neigh=None, lease=None, extra_collector=None,
     if executors is None:
         executors = {
             "pihole": {"enabled": True, "command": scripts["pihole"]},
-            "nft-wan": {"enabled": True, "command": scripts["nft-wan"]},
+            "nft-wan": {"enabled": True, "target_type": "ip",
+                        "command": scripts["nft-wan"]},
         }
     collector = {
         "neigh_path": os.path.join(tmp, "router_neigh.txt"),
@@ -263,9 +269,9 @@ with tempfile.TemporaryDirectory() as tmp:
     check("R06 acceptance is pending, not confirmed/applied (R29)",
           res["ok"] and not res["confirmed"] and not res["applied"]
           and res["enforcement"] == "pending")
-    check("R06 unknown check: operated_unconfirmed, not applied",
+    check("R06 unknown check: unknown, not applied",
           d.handle("human", {"cmd": "status"})["reconcile"]
-          ["pihole"]["status"] == "operated_unconfirmed")
+          ["pihole"]["status"] == "unknown")
 
 # --- R09: small TTL shortening reflected physically ---
 with tempfile.TemporaryDirectory() as tmp:

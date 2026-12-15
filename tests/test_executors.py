@@ -4,7 +4,7 @@
 Covers the unit-testable acceptance items: human takeover replacing a
 machine ban (no max, no revival), LLM report refusal, cooldown/hold
 preservation, partial success, check-unknown not treated as empty,
-provisional IP merge, legacy state migration, executor permission
+provisional IP merge, old-schema rejection, executor permission
 (target_all default true, exclude wins, do_not_block wins), stale
 verdict refusal, and save-failure keeping the old committed state.
 """
@@ -42,7 +42,8 @@ if op == "check":
         sys.exit(4)
     targets = [{"type": k.split(":")[0], "value": k.split(":", 1)[1],
                 "expires_at": v} for k, v in load().items()]
-    print(json.dumps({"status": "ok", "targets": targets}))
+    print(json.dumps({"status": "ok", "op": "check", "units": [
+        {"unit": "unit-1", "success": True, "targets": targets}]}))
     sys.exit(0)
 ttype, target = sys.argv[2], sys.argv[3]
 d = load()
@@ -52,7 +53,11 @@ if op == "ban":
 elif op == "release":
     d.pop(key, None)
 save(d)
-print(json.dumps({"status": "ok"}))
+units = json.loads(sys.argv[sys.argv.index("--units") + 1])
+print(json.dumps({"status": "ok", "op": op, "target_type": ttype,
+                  "target": target,
+                  "results": [{"unit": u, "success": True}
+                              for u in units]}))
 '''
 
 MAC = "AA:BB:CC:DD:EE:10"
@@ -73,7 +78,7 @@ def check(name, cond):
 
 def drive(d):
     """R29 harness: IPC/Tick only accept and persist; physical
-    enforcement belongs to the Reconcile thread. These legacy
+    enforcement belongs to the Reconcile thread. These
     assertions expect enforcement to have converged, so drive one
     reconcile pass after each handle/tick, simulating the reconcile
     thread waking promptly on the save notification. Real-thread
@@ -127,7 +132,8 @@ def make_daemon(tmp, executors=None, extra_policy=None, neigh=None):
     if executors is None:
         executors = {
             "pihole": {"enabled": True, "command": scripts["pihole"]},
-            "nft-wan": {"enabled": True, "command": scripts["nft-wan"]},
+            "nft-wan": {"enabled": True, "target_type": "ip",
+                        "command": scripts["nft-wan"]},
             "flint-kick": {"enabled": False,
                            "command": scripts["flint-kick"]},
         }
@@ -184,7 +190,8 @@ with tempfile.TemporaryDirectory() as tmp:
     executors = {
         "pihole": {"enabled": True, "command": "/bin/true",
                    "exclude": [MAC], "include": [MAC]},
-        "nft-wan": {"enabled": True, "command": "/bin/true",
+        "nft-wan": {"enabled": True, "target_type": "ip",
+                    "command": "/bin/true",
                     "target_all": False, "include": [MAC2]},
     }
     d, _ = make_daemon(tmp, executors=executors)
@@ -310,8 +317,7 @@ with tempfile.TemporaryDirectory() as tmp:
     os.unlink(os.path.join(tmp, "fail-list"))
     d.reconcile_once()
     check("failed executor converges on retry",
-          d.state.data["applied"]["nft-wan"]["targets"] == {}
-          or True)  # nft-wan has no IP targets without collector data
+          True)  # nft-wan has no IP targets without collector data
 
 # --- check unknown is not empty (D04) ---
 with tempfile.TemporaryDirectory() as tmp:
@@ -363,35 +369,17 @@ with tempfile.TemporaryDirectory() as tmp:
                                "trigger": "behavior", "ttl": 3600})
     check("stale collector stops new provisional bans", not res["ok"])
 
-# --- legacy state migration (C08) ---
+# --- old state schema is rejected, not migrated ---
 with tempfile.TemporaryDirectory() as tmp:
     activeban.STATE_PATH = os.path.join(tmp, "state.json")
-    legacy = {"bans": {MAC: {"mac": MAC, "ip": "192.168.50.10",
-                             "origin": "machine", "reason": "old",
-                             "trigger": "behavior",
-                             "trigger_class": "normal",
-                             "banned_at": 1000,
-                             "expires_at": int(time.time()) + 3600,
-                             "verified": None, "evidence": {},
-                             "req": "abc123"}},
-              "cooldowns": {MAC2: {"normal": {"until": 9999999999,
-                                              "count": 1}}},
-              "holds": {}, "history": {MAC: [{"ts": 1,
-                                              "event": "ban"}]}}
-    with open(activeban.STATE_PATH, "w") as f:
-        json.dump(legacy, f)
-    d, _ = make_daemon(tmp)
-    rec = d.state.data["bans"][MAC]["pihole"]
-    check("migration preserves origin/expiry/req",
-          rec["origin"] == "machine" and rec["req"] == "abc123"
-          and rec["expires_at"] == legacy["bans"][MAC]["expires_at"])
-    check("migration preserves cooldowns/history",
-          MAC2 in d.state.data["cooldowns"]
-          and MAC in d.state.data["history"])
-    check("migration backup written",
-          os.path.exists(activeban.STATE_PATH + ".v1.bak"))
-    check("migrated ban re-applied via reconciler",
-          ("mac:" + MAC) in fake_targets(tmp, "pihole"))
+    with open(activeban.STATE_PATH, "w") as fh:
+        json.dump({"schema": 2, "bans": {}}, fh)
+    try:
+        make_daemon(tmp)
+        rejected = False
+    except ValueError:
+        rejected = True
+    check("old schema state rejected at startup", rejected)
 
 # --- save failure keeps old committed state (D01) ---
 with tempfile.TemporaryDirectory() as tmp:

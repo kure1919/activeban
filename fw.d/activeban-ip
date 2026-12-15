@@ -10,23 +10,43 @@
 # would run (dry run simulates a missing table and empty sets so the
 # full structure-check / rebuild / operation sequence is visible).
 #
-# Contract:  activeban-ip ban|release ip <IP> [ttl_seconds]
-#            activeban-ip check
-# Exit codes: 0 = success, 3 = not applicable, 4 = unknown,
-#             other = failure. Last stdout line is machine-readable JSON.
-# "unknown" (4) means the actual state could not be observed (nft
-# execution failure or uninterpretable output); it is never reported
-# as an empty set or as success.
+# Contract (Unit IF, shared by all executors; this executor owns the
+# single unit "gateway" and the daemon does not know that):
+#   activeban-ip check
+#     -> {"status":"ok","op":"check","units":[{"unit":"gateway",
+#          "success":true,"targets":[{"type":"ip","value":...,
+#          "expires_at":...}]}]}            (exit 0)
+#        {"status":"unknown","op":"check","units":[{"unit":"gateway",
+#          "success":false}]}               (exit 4, unobservable;
+#          never faked as an empty target set)
+#   activeban-ip ban ip <IP> <ttl_seconds> --units '["gateway"]'
+#   activeban-ip release ip <IP> --units '["gateway"]'
+#     -> {"status":"ok"|"partial"|"failed"|"not_applicable",
+#         "op":...,"target_type":"ip","target":...,
+#         "results":[{"unit":"gateway","success":bool}]}
+#        (exit 0 / 1 / 1 / 3). An unknown unit fails only itself:
+#        "gateway" still runs when listed; without it nothing is
+#        touched and every result is false. Empty / duplicate /
+#        malformed --units and any other bad argument fail without
+#        touching nft. A mac target is not_applicable (exit 3).
+# Last stdout line is machine-readable JSON. Extra diagnostic fields
+# (error, rebuilt, dry_run, ...) may accompany the contract fields.
 #
 # Two modes:
 # - Local mode (runs on the gateway, e.g. as an SSH forced command):
 #   ACTIVEBAN_NFT_LOCAL=1. If SSH_ORIGINAL_COMMAND is set it is parsed
-#   and validated as the argv (forced-command pattern); the client's
-#   requested command is never executed as shell.
+#   and validated as the argv (forced-command pattern, Unit IF form
+#   only); the client's requested command is never executed as shell.
 # - SSH mode (runs on the daemon host): reads NFT_HOST / NFT_USER /
 #   NFT_KEY from /etc/activeban/fw-target.conf (parsed, not executed)
-#   and forwards the operation to the gateway's forced command.
-#   The key must be separate from kick/lease/neigh keys.
+#   and forwards the validated argv -- including --units -- verbatim
+#   (each argument shell-quoted) to the gateway's forced command, so
+#   SSH_ORIGINAL_COMMAND there recovers exactly the same argv. The
+#   key must be separate from kick/lease/neigh keys. Outcomes that
+#   need no gateway state (bad arguments, mac target, no "gateway"
+#   unit requested) are answered locally without an SSH round trip;
+#   a transport failure is reported in the same Unit IF shape
+#   (check: unknown/4, ban/release: failed/1, all results false).
 #
 # Local-mode configuration (environment, set in the forced-command
 # wrapper or init script on the gateway):
@@ -72,15 +92,16 @@
 # the JSON payload (rebuilt / rebuild_reasons / preserved_elements /
 # dropped_elements; "recreated" is kept as an alias of "rebuilt").
 # If the structure cannot be observed at all (nft failure other than
-# "table missing", or uninterpretable JSON) the operation reports
-# unknown instead of rebuilding blindly over unread elements.
+# "table missing", or uninterpretable JSON) the operation fails
+# (check: unknown) instead of rebuilding blindly over unread
+# elements.
 #
 # ban refreshes an existing element's timeout with delete+add in a
 # single nft -f transaction (presence is read first, because delete
 # of an absent element would abort the transaction; a failed
 # transaction is retried against a fresh read). release deletes the
-# element and then reads the set back: still present = failure,
-# absent = success (idempotent), unreadable = unknown.
+# element and then reads the set back: still present or unreadable
+# = failure, absent = success (idempotent).
 # Router input/output and same-L2 lateral traffic are out of scope.
 import ipaddress
 import json
@@ -91,7 +112,9 @@ import shlex
 import subprocess
 import sys
 import time
+from collections import namedtuple
 
+UNIT = "gateway"  # the single Unit IF unit this executor owns
 TABLE = "activeban_wan"
 CHAIN = "forward"
 PRIORITY = -10
@@ -109,11 +132,33 @@ CONF_PATH = os.environ.get("ACTIVEBAN_TARGET_CONF",
 
 
 class UnknownError(Exception):
-    """Actual state could not be observed; report exit 4, not empty."""
+    """Actual state could not be observed (check: unknown/exit 4,
+    never an empty set; ban/release: that unit simply failed)."""
 
 
 class NftError(RuntimeError):
     """An nft mutation was attempted and failed."""
+
+
+# op: check|ban|release; target_type: ip|mac|None; target: canonical
+# IP string, raw mac string, or None; addr: ipaddress object or None;
+# ttl: ban only; units: requested unit ids (ban/release), else None.
+Parsed = namedtuple("Parsed",
+                    "op target_type target addr ttl units")
+
+
+class ArgError(ValueError):
+    """Bad argv. Carries whatever of the request could be identified
+    so the failure can still be reported in Unit IF shape (results
+    all false for the units that could be read, [] otherwise)."""
+
+    def __init__(self, message, op=None, target_type=None,
+                 target=None, units=None):
+        super().__init__(message)
+        self.op = op
+        self.target_type = target_type
+        self.target = target
+        self.units = units
 
 
 def emit(status, code, **fields):
@@ -123,37 +168,129 @@ def emit(status, code, **fields):
     return code
 
 
-def parse_argv(argv):
-    """Validate the common contract. Returns (op, ip, ttl) or raises.
+def _results(units, gateway_success):
+    """One result per requested unit, in request order. Unknown
+    units (anything but UNIT) always fail; only UNIT can succeed."""
+    return [{"unit": u, "success": bool(gateway_success and u == UNIT)}
+            for u in units]
 
-    Format validation (parseable IP, not link-local/multicast/
+
+def emit_op_result(parsed, gateway_success, **extra):
+    """ban/release verdict from the gateway outcome: ok when every
+    requested unit succeeded, partial when some did, else failed."""
+    results = _results(parsed.units, gateway_success)
+    if all(r["success"] for r in results):
+        status, code = "ok", 0
+    elif any(r["success"] for r in results):
+        status, code = "partial", 1
+    else:
+        status, code = "failed", 1
+    return emit(status, code, op=parsed.op,
+                target_type=parsed.target_type, target=parsed.target,
+                results=results, **extra)
+
+
+def emit_not_applicable(parsed, **extra):
+    return emit("not_applicable", 3, op=parsed.op,
+                target_type=parsed.target_type, target=parsed.target,
+                results=_results(parsed.units, False), **extra)
+
+
+def emit_check_unknown(error, **extra):
+    """Unobservable check: success false and no targets key at all,
+    so it can never be read as an empty (all-clear) set."""
+    return emit("unknown", 4, op="check",
+                units=[{"unit": UNIT, "success": False}],
+                error=str(error)[:300], **extra)
+
+
+def emit_arg_error(e):
+    if e.op == "check":
+        return emit("failed", 1, op="check",
+                    units=[{"unit": UNIT, "success": False}],
+                    error=str(e)[:300])
+    if e.op in ("ban", "release"):
+        return emit("failed", 1, op=e.op, target_type=e.target_type,
+                    target=e.target,
+                    results=_results(e.units or [], False),
+                    error=str(e)[:300])
+    return emit("failed", 1, op=e.op, error=str(e)[:300])
+
+
+def _parse_units(text, **ctx):
+    """--units value: a JSON list of distinct non-empty strings.
+    Unknown unit ids are accepted here and fail per-unit later;
+    empty / duplicate / malformed lists are argument errors."""
+    try:
+        units = json.loads(text)
+    except ValueError:
+        raise ArgError("--units is not valid JSON", **ctx)
+    if not isinstance(units, list) or not units \
+            or not all(isinstance(u, str) and 0 < len(u) <= 256
+                       and all(ord(c) >= 0x20 and ord(c) != 0x7f
+                               for c in u)
+                       for u in units):
+        raise ArgError("--units must be a non-empty JSON list of "
+                       "unit id strings", **ctx)
+    if len(set(units)) != len(units):
+        # Report the distinct ids (all false) so the caller can see
+        # which units were meant, but execute nothing.
+        raise ArgError("--units contains duplicates",
+                       units=list(dict.fromkeys(units)), **ctx)
+    return units
+
+
+def parse_argv(argv):
+    """Validate the Unit IF contract. Returns Parsed or raises
+    ArgError (nothing has been touched at that point).
+
+    IP format validation (parseable, not link-local/multicast/
     loopback/unspecified/scoped) applies to ban and release alike;
-    the allowed-CIDR / protected guard is ban-only (see guard())."""
+    the allowed-CIDR / protected guard is ban-only (see guard()).
+    A mac target parses fine and is answered not_applicable by the
+    caller; any other target type is an argument error."""
     if not argv:
-        raise ValueError("no operation")
+        raise ArgError("no operation")
     op = argv[0]
     if op == "check":
         if len(argv) != 1:
-            raise ValueError("check takes no arguments")
-        return op, None, None
+            raise ArgError("check takes no arguments", op=op)
+        return Parsed(op, None, None, None, None, None)
     if op not in ("ban", "release"):
-        raise ValueError("unknown operation %r" % op)
-    if op == "ban" and len(argv) != 4:
-        raise ValueError("usage: ban ip <IP> <ttl>")
-    if op == "release" and len(argv) != 3:
-        raise ValueError("usage: release ip <IP>")
-    if argv[1] != "ip":
-        raise ValueError("unsupported target type %r" % argv[1])
-    addr = ipaddress.ip_address(argv[2])  # rejects CIDR / junk
-    if addr.is_link_local or addr.is_multicast or addr.is_loopback \
-            or addr.is_unspecified or getattr(addr, "scope_id", None):
-        raise ValueError("target ip not ban-able: %s" % addr)
+        raise ArgError("unknown operation %r" % op, op=op)
+    usage = ("usage: ban <ip|mac> <target> <ttl> --units '[...]'"
+             if op == "ban" else
+             "usage: release <ip|mac> <target> --units '[...]'")
+    want = 6 if op == "ban" else 5
+    target_type = argv[1] if len(argv) > 1 else None
+    target = argv[2] if len(argv) > 2 else None
+    ctx = {"op": op, "target_type": target_type, "target": target}
+    if len(argv) != want or argv[-2] != "--units":
+        raise ArgError(usage, **ctx)
+    units = _parse_units(argv[-1], **ctx)
+    ctx["units"] = units
+    if target_type not in ("ip", "mac"):
+        raise ArgError("unsupported target type %r" % target_type,
+                       **ctx)
     ttl = None
     if op == "ban":
+        if not re.fullmatch(r"[0-9]+", argv[3]):
+            raise ArgError("bad ttl", **ctx)
         ttl = int(argv[3])
         if ttl <= 0 or ttl > 604800:
-            raise ValueError("bad ttl")
-    return op, addr, ttl
+            raise ArgError("bad ttl", **ctx)
+    if target_type == "mac":
+        if not target:
+            raise ArgError("empty mac target", **ctx)
+        return Parsed(op, target_type, target, None, ttl, units)
+    try:
+        addr = ipaddress.ip_address(target)  # rejects CIDR / junk
+    except ValueError:
+        raise ArgError("bad target ip %r" % target, **ctx)
+    if addr.is_link_local or addr.is_multicast or addr.is_loopback \
+            or addr.is_unspecified or getattr(addr, "scope_id", None):
+        raise ArgError("target ip not ban-able: %s" % addr, **ctx)
+    return Parsed(op, target_type, str(addr), addr, ttl, units)
 
 
 def guard(addr):
@@ -718,11 +855,23 @@ def _valid_structure_objects(wan):
     return objects
 
 
-def local_main(op, addr, ttl, nft=None, now_fn=time.time):
+def local_main(parsed, nft=None, now_fn=time.time):
+    op, addr, ttl = parsed.op, parsed.addr, parsed.ttl
+    # Outcomes that need no gateway state, decided before any
+    # configuration check or nft access (no physical operation).
+    if parsed.target_type == "mac":
+        return emit_not_applicable(
+            parsed, error="nft-wan bans ip targets only")
+    if op in ("ban", "release") and UNIT not in parsed.units:
+        return emit_op_result(
+            parsed, False,
+            error="unit %r not requested; nothing executed" % UNIT)
     wan = os.environ.get("ACTIVEBAN_WAN_IFACE", "")
     if not wan or not re.match(r"^[A-Za-z0-9_.-]+$", wan):
-        return emit("failed", 1, error="ACTIVEBAN_WAN_IFACE not set "
-                    "or invalid")
+        error = "ACTIVEBAN_WAN_IFACE not set or invalid"
+        if op == "check":
+            return emit_check_unknown(error)
+        return emit_op_result(parsed, False, error=error)
     nft = nft or Nft()
     extra = {}
     try:
@@ -742,11 +891,11 @@ def local_main(op, addr, ttl, nft=None, now_fn=time.time):
                 rc, err = nft.run_script(
                     build_ban_script(setname, addr, timeout, present))
                 if rc == 0:
-                    return emit("ok", 0, op=op, target=str(addr),
-                                timeout_seconds=timeout,
-                                dry_run=nft.dry,
-                                commands=nft.commands if nft.dry
-                                else None, **extra)
+                    return emit_op_result(
+                        parsed, True, timeout_seconds=timeout,
+                        dry_run=nft.dry,
+                        commands=nft.commands if nft.dry else None,
+                        **extra)
                 # Presence may have changed under us (expiry or a
                 # concurrent op); re-read and retry the transaction.
                 last_err = (err or "").strip()[:200]
@@ -764,33 +913,89 @@ def local_main(op, addr, ttl, nft=None, now_fn=time.time):
                     "release failed: %s still present in %s "
                     "(delete rc=%d: %s)"
                     % (addr, setname, rc, (err or "").strip()[:120]))
-            return emit("ok", 0, op=op, target=str(addr),
-                        dry_run=nft.dry,
-                        commands=nft.commands if nft.dry else None,
-                        **extra)
+            return emit_op_result(
+                parsed, True, dry_run=nft.dry,
+                commands=nft.commands if nft.dry else None, **extra)
         # check: enumerate managed elements with remaining timeouts
         now = int(now_fn())
         elements_by_set = {
             name: nft.list_set_elements(name, require_expires=True)
             for name in SETS}
-        return emit("ok", 0,
-                    targets=elements_to_targets(elements_by_set, now,
-                                                grace),
+        return emit("ok", 0, op="check",
+                    units=[{"unit": UNIT, "success": True,
+                            "targets": elements_to_targets(
+                                elements_by_set, now, grace)}],
                     dry_run=nft.dry,
                     commands=nft.commands if nft.dry else None, **extra)
-    except UnknownError as e:
-        if nft.structure and not extra:
-            extra.update(nft.structure)
-        return emit("unknown", 4, error=str(e)[:300], dry_run=nft.dry,
-                    commands=nft.commands if nft.dry else None, **extra)
     except Exception as e:
+        # UnknownError (unobservable state) and plain failures alike:
+        # check reports unknown, ban/release report the gateway unit
+        # as failed. Neither is ever dressed up as success/empty.
         if nft.structure and not extra:
             extra.update(nft.structure)
-        return emit("failed", 1, error=str(e)[:300], dry_run=nft.dry,
-                    commands=nft.commands if nft.dry else None, **extra)
+        diag = {"dry_run": nft.dry,
+                "commands": nft.commands if nft.dry else None}
+        diag.update(extra)
+        if op == "check":
+            return emit_check_unknown(e, **diag)
+        return emit_op_result(parsed, False, error=str(e)[:300],
+                              **diag)
 
 
-def ssh_main(argv):
+def _transport_failure(parsed, error):
+    """SSH/config failure in Unit IF shape: a check that could not
+    reach the gateway observed nothing (unknown), a ban/release
+    executed nothing (every requested unit false)."""
+    if parsed.op == "check":
+        return emit_check_unknown(error)
+    return emit_op_result(parsed, False, error=str(error)[:300])
+
+
+def _remote_verdict(parsed, stdout):
+    """Exit code for a gateway response, or None if its last stdout
+    line is not a Unit IF verdict for this request. The gateway runs
+    this same script, so anything else (old version, wrapper noise,
+    ssh error text) must not be passed on as a verdict."""
+    lines = [ln for ln in (stdout or "").splitlines() if ln.strip()]
+    if not lines:
+        return None
+    try:
+        rec = json.loads(lines[-1])
+    except ValueError:
+        return None
+    if not isinstance(rec, dict) or rec.get("op") != parsed.op:
+        return None
+    status = rec.get("status")
+    if parsed.op == "check":
+        units = rec.get("units")
+        if not isinstance(units, list) or len(units) != 1 \
+                or not isinstance(units[0], dict) \
+                or units[0].get("unit") != UNIT:
+            return None
+        if status == "ok" and units[0].get("success") is True \
+                and isinstance(units[0].get("targets"), list):
+            return 0
+        if status == "unknown" and units[0].get("success") is False:
+            return 4
+        return None
+    results = rec.get("results")
+    if rec.get("target_type") != parsed.target_type \
+            or rec.get("target") != parsed.target \
+            or not isinstance(results, list) \
+            or [r.get("unit") if isinstance(r, dict) else None
+                for r in results] != list(parsed.units) \
+            or not all(isinstance(r.get("success"), bool)
+                       for r in results):
+        return None
+    successes = [r["success"] for r in results]
+    want = ("ok" if all(successes)
+            else "partial" if any(successes) else "failed")
+    if status != want:
+        return None
+    return 0 if status == "ok" else 1
+
+
+def ssh_main(argv, parsed, run=subprocess.run):
     conf = {}
     conf_path = os.environ.get("ACTIVEBAN_TARGET_CONF", CONF_PATH)
     try:
@@ -800,27 +1005,42 @@ def ssh_main(argv):
                 if m:
                     conf[m.group(1)] = m.group(2).strip().strip("'\"")
     except OSError as e:
-        return emit("failed", 1, error="cannot read %s: %s"
-                    % (conf_path, e))
+        return _transport_failure(parsed, "cannot read %s: %s"
+                                  % (conf_path, e))
     host, user, key = (conf.get("NFT_HOST"), conf.get("NFT_USER"),
                        conf.get("NFT_KEY"))
     if not (host and user and key):
-        return emit("failed", 1,
-                    error="NFT_HOST/NFT_USER/NFT_KEY not configured")
+        return _transport_failure(
+            parsed, "NFT_HOST/NFT_USER/NFT_KEY not configured")
+    # Forward the validated argv verbatim, --units included: every
+    # argument is shell-quoted, so shlex.split(SSH_ORIGINAL_COMMAND)
+    # on the gateway recovers exactly this argv and no argument
+    # (unit id, target) can break out into shell syntax. The remote
+    # command is the single argument after the destination.
     remote = " ".join(shlex.quote(a) for a in argv)
     try:
-        r = subprocess.run(
-            ["ssh", "-i", key, "-o", "BatchMode=yes",
-             "-o", "StrictHostKeyChecking=yes",
-             "-o", "ConnectTimeout=5", "%s@%s" % (user, host),
-             "--", remote],
-            capture_output=True, text=True, timeout=25)
+        r = run(["ssh", "-i", key, "-o", "BatchMode=yes",
+                 "-o", "StrictHostKeyChecking=yes",
+                 "-o", "ConnectTimeout=5", "%s@%s" % (user, host),
+                 remote],
+                capture_output=True, text=True, timeout=25)
     except Exception as e:
-        return emit("failed", 1, error=str(e)[:200])
-    sys.stdout.write(r.stdout)
+        return _transport_failure(parsed, e)
+    if r.stdout:
+        sys.stdout.write(r.stdout)
     if r.stderr:
         sys.stderr.write(r.stderr)
-    return r.returncode
+    code = _remote_verdict(parsed, r.stdout)
+    if code is not None:
+        return code
+    # No usable verdict came back: keep whatever the gateway/ssh
+    # printed as diagnostics, then put our own Unit IF verdict on
+    # the last stdout line.
+    if r.stdout and not r.stdout.endswith("\n"):
+        sys.stdout.write("\n")
+    return _transport_failure(
+        parsed, "no Unit IF verdict from gateway (ssh rc=%d)"
+        % r.returncode)
 
 
 def main(argv):
@@ -832,15 +1052,22 @@ def main(argv):
         try:
             argv = shlex.split(original)
         except ValueError:
-            return emit("failed", 64, error="unparseable command")
+            return emit("failed", 1, op=None,
+                        error="unparseable command")
         os.environ["ACTIVEBAN_NFT_LOCAL"] = "1"
     try:
-        op, addr, ttl = parse_argv(argv)
-    except Exception as e:
-        return emit("failed", 64, error=str(e)[:200])
-    if os.environ.get("ACTIVEBAN_NFT_LOCAL") == "1":
-        return local_main(op, addr, ttl)
-    return ssh_main(argv)
+        parsed = parse_argv(argv)
+    except ArgError as e:
+        return emit_arg_error(e)
+    # mac targets and requests that do not name the gateway unit are
+    # decided without gateway state, so SSH mode answers them
+    # locally instead of depending on the gateway being reachable.
+    if os.environ.get("ACTIVEBAN_NFT_LOCAL") == "1" \
+            or parsed.target_type == "mac" \
+            or (parsed.op in ("ban", "release")
+                and UNIT not in parsed.units):
+        return local_main(parsed)
+    return ssh_main(argv, parsed)
 
 
 if __name__ == "__main__":

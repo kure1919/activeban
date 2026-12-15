@@ -22,9 +22,17 @@ to be automatic, which means the safety engineering has to live in the
 2. **Controller** (activeban daemon): owns the policy, the ban state, the TTLs,
    and every authority decision. It is the only component that talks to the
    enforcement commands.
-3. **Enforcement** (external commands): applies/removes the actual block on
-   a router or AP (iptables, nftables, hostapd deny lists, …). Deliberately
-   dumb: it receives (MAC, IP, TTL) and returns an exit code.
+3. **Enforcement** (external executor commands): applies/removes the actual
+   block on a router or AP (Pi-hole groups, nftables, hostapd deny lists, …).
+   Every executor speaks one Unit interface: `check` (no arguments) reports
+   the units it manages and what is banned on each, `ban`/`release` act on
+   named units (`--units`) and report per-unit success. A unit is whatever
+   the executor manages independently — a Pi-hole server, the gateway, a
+   Wi-Fi BSS. The unit composition is the executor's own knowledge; the
+   daemon tracks desired/observed/applied state per unit without knowing
+   what a unit is, and units succeed or fail independently (partial success
+   is kept, never rolled back). There is no legacy command-pair interface
+   and no compatibility layer for old daemon/policy/state versions.
 4. **LLM verification**: a separate process running as its own user. After
    each machine ban it reviews the evidence and either releases the ban
    (false positive) or keeps it with a stated reason. Both outcomes are
@@ -88,6 +96,11 @@ element timeout, so expiry does not depend on the daemon being alive).
 - Rules persist on a router while a daemon may not; always pair persistent
   rules with an expiry mechanism (daemon TTL, nft element timeout, or a
   reconciler that re-asserts desired state).
+- **DNS-layer (Pi-hole)**: each configured server is one unit. A ban that
+  lands on only one server still leaks through the other resolver, so the
+  daemon keeps the successful unit, records exactly which units it applied,
+  and repairs the rest on the next reconcile — it does not roll the
+  successful unit back.
 
 ## What activeban is not
 

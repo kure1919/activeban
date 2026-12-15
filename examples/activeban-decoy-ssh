@@ -1,0 +1,164 @@
+#!/usr/bin/env python3
+"""nemesis-side SSH forced-command receiver for the decoy sensor (S05).
+
+Install root-owned as /usr/local/sbin/activeban-decoy-ssh and reference it
+from qsensor's authorized_keys with restrict,command="...". The sensor
+sends exactly one JSON object on stdin:
+{"ip": ..., "evidence": {...}, "report_id": ...}.
+
+Unlike examples/activeban-report-ssh (which passes stdin through to
+`report --json-stdin`, including caller-chosen trigger/ttl/executors),
+this receiver validates and rebuilds the event server-side:
+trigger and TTL are fixed here, executors/mac are never accepted from
+the sensor, the source IP must be inside VLAN 10/20, and the evidence
+destination must be that VLAN's decoy .10. A leaked sensor key can then
+only forge decoy REPORTs for in-scope addresses.
+"""
+import ipaddress
+import json
+import math
+import subprocess
+import sys
+
+MAX_INPUT_BYTES = 8192
+FIXED_TRIGGER = "decoy"
+FIXED_TTL = 21600
+ACTIVEBAN_CLI = "/usr/local/sbin/activeban.py"
+# source CIDR -> the only decoy destination valid for it
+SCOPES = {
+    ipaddress.ip_network("192.168.10.0/24"): "192.168.10.10",
+    ipaddress.ip_network("192.168.20.0/24"): "192.168.20.10",
+}
+EVIDENCE_KEYS = {"source_ip", "destination_ip", "interface",
+                 "protocol", "first_seen", "last_seen",
+                 "destination_ports", "warn_ports", "record_ports",
+                 "syn_count", "distinct_ports", "ports_truncated",
+                 "connection_established"}
+# decoy destination -> the only receiving interface valid for it
+# (sensor faces: wlan0 = IoT VLAN 20, wlan1 = human VLAN 10)
+INTERFACE_BY_DECOY = {"192.168.20.10": "wlan0",
+                      "192.168.10.10": "wlan1"}
+
+
+def _is_int(value):
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def validate(raw):
+    """Return the rebuilt report event, or raise ValueError."""
+    if len(raw) > MAX_INPUT_BYTES:
+        raise ValueError("input too large")
+    try:
+        obj = json.loads(raw)
+    except (ValueError, UnicodeDecodeError):
+        raise ValueError("bad json")
+    if not isinstance(obj, dict) \
+            or set(obj) - {"ip", "evidence", "report_id"}:
+        raise ValueError("unexpected fields")
+    report_id = obj.get("report_id")
+    if not isinstance(report_id, str) \
+            or not report_id or len(report_id) > 128:
+        raise ValueError("bad report_id")
+    try:
+        src = ipaddress.ip_address(obj.get("ip", ""))
+    except ValueError:
+        raise ValueError("bad ip")
+    scope = next(((net, d) for net, d in SCOPES.items()
+                  if src in net), None)
+    if scope is None:
+        raise ValueError("ip out of scope")
+    net, decoy = scope
+    # The decoy itself, the gateway, and network/broadcast
+    # addresses are never ban targets (R58).
+    if str(src) in (decoy, str(net.network_address),
+                    str(net.broadcast_address),
+                    str(net.network_address + 1)):
+        raise ValueError("ip out of scope")
+    ev = obj.get("evidence")
+    if not isinstance(ev, dict) or set(ev) != EVIDENCE_KEYS:
+        raise ValueError("bad evidence")
+    if ev.get("source_ip") != str(src) \
+            or ev.get("destination_ip") != decoy \
+            or ev.get("protocol") != "tcp" \
+            or ev.get("interface") != INTERFACE_BY_DECOY[decoy] \
+            or ev.get("connection_established") is not False:
+        raise ValueError("evidence mismatch")
+    first_seen = ev.get("first_seen")
+    last_seen = ev.get("last_seen")
+    for ts in (first_seen, last_seen):
+        if isinstance(ts, bool) \
+                or not isinstance(ts, (int, float)) \
+                or not math.isfinite(ts) or ts <= 0:
+            raise ValueError("bad timestamps")
+    # Bundling window is at most 120s; allow generous clock/window
+    # slack but reject incoherent spans.
+    if last_seen < first_seen or last_seen - first_seen > 3600:
+        raise ValueError("bad timestamps")
+    ports = ev.get("destination_ports")
+    if not isinstance(ports, list) or not ports or len(ports) > 64 \
+            or any(not _is_int(p) or not 1 <= p <= 65535
+                   for p in ports) \
+            or len(set(ports)) != len(ports):
+        raise ValueError("bad ports")
+    for key in ("warn_ports", "record_ports"):
+        subset = ev.get(key)
+        if not isinstance(subset, list) or len(subset) > 64 \
+                or any(not _is_int(p) or p not in ports
+                       for p in subset) \
+                or len(set(subset)) != len(subset):
+            raise ValueError("bad ports")
+    if set(ev["warn_ports"]) & set(ev["record_ports"]):
+        raise ValueError("bad ports")
+    distinct = ev.get("distinct_ports")
+    if not _is_int(distinct) or distinct != len(set(ports)):
+        raise ValueError("bad distinct_ports")
+    truncated = ev.get("ports_truncated")
+    if not _is_int(truncated) or truncated < 0 \
+            or truncated > 65535:
+        raise ValueError("bad ports_truncated")
+    syn_count = ev.get("syn_count")
+    if not _is_int(syn_count) or syn_count < distinct \
+            or syn_count > 100000:
+        raise ValueError("bad syn_count")
+    event = {
+        "ip": str(src),
+        "trigger": FIXED_TRIGGER,
+        "ttl": FIXED_TTL,
+        "reason": "decoy contact on management port(s) %s"
+                  % ",".join(str(p) for p in sorted(set(ports))),
+        "evidence": ev,
+    }
+    # Resend dedupe identity, scoped to this authenticated
+    # detector by the daemon (M21/R59).
+    event["report_id"] = report_id
+    return event
+
+
+def main():
+    raw = sys.stdin.buffer.read(MAX_INPUT_BYTES + 1)
+    try:
+        event = validate(raw)
+    except ValueError as exc:
+        # Definitive refusal: resending the same bytes cannot pass.
+        print(json.dumps({"ok": False, "error": str(exc),
+                          "retryable": False}))
+        return 1
+    try:
+        proc = subprocess.run(
+            ["/usr/bin/python3", ACTIVEBAN_CLI, "report",
+             "--json-stdin"],
+            input=json.dumps(event).encode(), capture_output=True,
+            timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        # R66: daemon unreachable/timeout is retryable with the
+        # same report_id; it is not a definitive refusal.
+        print(json.dumps({"ok": False,
+                          "error": "daemon call failed: %s" % exc,
+                          "retryable": True}))
+        return 1
+    sys.stdout.write(proc.stdout.decode("utf-8", "replace"))
+    return proc.returncode
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,10 +1,21 @@
 #!/usr/bin/env python3
-"""Stub-based tests for the Pi-hole independent executor
-(fw.d/activeban-pihole): check read-back (R05) and opt-in IP
-targets (R20), delegating to the pair scripts.
+"""Stub-based tests for the Pi-hole Unit executor
+(fw.d/activeban-pihole).
 
-Reuses the fake Pi-hole v6 API from test_pihole_pair.py and runs the
-actual executor + pair scripts as subprocesses against it.
+Each configured Pi-hole instance is one independent Unit (unit id =
+its PIHOLE_URLS entry). These tests spin up fake Pi-hole v6 API
+servers (in-memory state, real HTTP on localhost) and run the actual
+executor as a subprocess against them. The fake mimics the
+documented FTL v6 behaviour the executor depends on, including the
+quirk that a wrong password can be answered with HTTP 200,
+"valid": true and a null sid.
+
+Covered Unit-interface behaviour: per-unit ban/release/check,
+partial success reported as-is (no cross-instance rollback),
+unknown unit ids failing only themselves, zero/duplicate units as
+configuration errors, effective:false for non-exclusive ban-group
+membership, other-type clients kept out of targets, and opt-in IP
+targets (not_applicable when disabled, release never gated).
 
 Run: python3 test_pihole_executor.py   (exit 0 = all passed)
 """
@@ -13,38 +24,242 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, HERE)
-from test_pihole_pair import FakePihole, MAC, PASSWORD, GROUP  # noqa: E402
-
 EXECUTOR = os.path.join(HERE, "..", "activeban-pihole")
-BAN = os.path.join(HERE, "..", "activeban-ban-pihole")
-RELEASE = os.path.join(HERE, "..", "activeban-release-pihole")
-IP_TARGET = "192.168.20.216"
+MAC = "AA:BB:CC:DD:EE:01"
 OTHER_MAC = "AA:BB:CC:DD:EE:02"
+IP_TARGET = "192.168.20.216"
+PASSWORD = "test-password"
+GROUP = "activeban-banned"
+UNKNOWN_UNIT = "http://127.0.0.1:9"
 
 
+# ---------------------------------------------------------------- fake
+class FakePihole:
+    def __init__(self, password=PASSWORD):
+        self.password = password
+        self.sids = set()
+        self.groups = [{"id": 0, "name": "Default", "comment": "",
+                        "enabled": True}]
+        self.next_group_id = 1
+        self.domains = []          # deny/regex entries
+        self.clients = []          # {"client","comment","groups"}
+        self.fail = set()          # {(method, path_prefix)} -> HTTP 500
+        self.httpd = None
+        self.port = None
+
+    # -- state helpers used by tests --------------------------------
+    def group_id(self, name):
+        for g in self.groups:
+            if g["name"] == name:
+                return g["id"]
+        return None
+
+    def client_entry(self, mac):
+        for c in self.clients:
+            if c["client"].lower() == mac.lower():
+                return c
+        return None
+
+    def add_group(self, name):
+        gid = self.next_group_id
+        self.next_group_id += 1
+        self.groups.append({"id": gid, "name": name, "comment": "",
+                            "enabled": True})
+        return gid
+
+    # -- HTTP plumbing ------------------------------------------------
+    def start(self):
+        fake = self
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def _send(self, code, obj):
+                body = json.dumps(obj).encode()
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def _error(self, code, message):
+                self._send(code, {"error": {"key": "bad_request",
+                                            "message": message,
+                                            "hint": ""}})
+
+            def _body(self):
+                length = int(self.headers.get("Content-Length") or 0)
+                if not length:
+                    return {}
+                return json.loads(self.rfile.read(length).decode())
+
+            def _authed(self):
+                return self.headers.get("X-FTL-SID") in fake.sids
+
+            def _handle(self, method):
+                parsed = urllib.parse.urlparse(self.path)
+                path = parsed.path
+                for (m, prefix) in list(fake.fail):
+                    if m == method and path.startswith(prefix):
+                        return self._error(500, "injected failure")
+                if path == "/api/auth" and method == "POST":
+                    body = self._body()
+                    if body.get("password") == fake.password:
+                        sid = "SID-%d" % (len(fake.sids) + 1)
+                        fake.sids.add(sid)
+                        return self._send(200, {"session": {
+                            "valid": True, "totp": False, "sid": sid,
+                            "validity": 300}})
+                    # documented v6 quirk: bad password, null sid
+                    return self._send(200, {"session": {
+                        "valid": True, "totp": False, "sid": None}})
+                if not self._authed():
+                    return self._error(401, "Unauthorized")
+                if path == "/api/auth" and method == "DELETE":
+                    fake.sids.discard(self.headers.get("X-FTL-SID"))
+                    return self._send(200, {})
+                if path == "/api/groups":
+                    if method == "GET":
+                        return self._send(200, {"groups": fake.groups})
+                    if method == "POST":
+                        body = self._body()
+                        if fake.group_id(body.get("name")) is not None:
+                            return self._error(400, "group already exists")
+                        gid = fake.add_group(body["name"])
+                        created = [g for g in fake.groups
+                                   if g["id"] == gid]
+                        return self._send(201, {"groups": created})
+                if path.startswith("/api/groups/") and method == "PUT":
+                    name = urllib.parse.unquote(path[len("/api/groups/"):])
+                    body = self._body()
+                    for g in fake.groups:
+                        if g["name"] == name:
+                            g["comment"] = body.get("comment",
+                                                    g["comment"])
+                            g["enabled"] = body.get("enabled",
+                                                    g["enabled"])
+                            return self._send(200, {"groups": [g]})
+                    return self._error(404, "no such group")
+                if path == "/api/domains/deny/regex":
+                    if method == "GET":
+                        return self._send(200, {"domains": fake.domains})
+                    if method == "POST":
+                        body = self._body()
+                        for d in fake.domains:
+                            if d["domain"] == body.get("domain"):
+                                return self._error(400,
+                                                   "domain already exists")
+                        entry = {"domain": body["domain"],
+                                 "comment": body.get("comment", ""),
+                                 "groups": body.get("groups", [0]),
+                                 "enabled": body.get("enabled", True),
+                                 "id": len(fake.domains) + 1,
+                                 "type": "deny", "kind": "regex"}
+                        fake.domains.append(entry)
+                        return self._send(201, {"domains": [entry]})
+                if path.startswith("/api/domains/deny/regex/") \
+                        and method == "PUT":
+                    dom = urllib.parse.unquote(
+                        path[len("/api/domains/deny/regex/"):])
+                    body = self._body()
+                    for d in fake.domains:
+                        if d["domain"] == dom:
+                            d["comment"] = body.get("comment",
+                                                    d["comment"])
+                            d["groups"] = body.get("groups", d["groups"])
+                            d["enabled"] = body.get("enabled",
+                                                    d["enabled"])
+                            return self._send(200, {"domains": [d]})
+                    return self._error(404, "no such domain")
+                if path == "/api/clients":
+                    if method == "GET":
+                        return self._send(200, {"clients": fake.clients})
+                    if method == "POST":
+                        body = self._body()
+                        if fake.client_entry(body.get("client", "")):
+                            return self._error(400,
+                                               "client already exists")
+                        entry = {"client": body["client"],
+                                 "comment": body.get("comment", ""),
+                                 "groups": body.get("groups", [0])}
+                        fake.clients.append(entry)
+                        return self._send(201, {"clients": [entry]})
+                if path.startswith("/api/clients/"):
+                    client = urllib.parse.unquote(
+                        path[len("/api/clients/"):])
+                    entry = fake.client_entry(client)
+                    if method == "PUT":
+                        if entry is None:
+                            return self._error(404, "no such client")
+                        body = self._body()
+                        entry["comment"] = body.get("comment",
+                                                    entry["comment"])
+                        entry["groups"] = body.get("groups",
+                                                   entry["groups"])
+                        return self._send(200, {"clients": [entry]})
+                    if method == "DELETE":
+                        if entry is None:
+                            return self._error(404, "no such client")
+                        fake.clients.remove(entry)
+                        return self._send(200, {})
+                return self._error(404, "no such endpoint: " + path)
+
+            do_GET = lambda self: self._handle("GET")
+            do_POST = lambda self: self._handle("POST")
+            do_PUT = lambda self: self._handle("PUT")
+            do_DELETE = lambda self: self._handle("DELETE")
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.httpd.server_address[1]
+        threading.Thread(target=self.httpd.serve_forever,
+                         daemon=True).start()
+        return self
+
+    def stop(self):
+        if self.httpd:
+            self.httpd.shutdown()
+            self.httpd.server_close()
+            self.httpd = None
+
+    @property
+    def url(self):
+        return "http://127.0.0.1:%d" % self.port
+
+
+# ---------------------------------------------------------------- driver
 class Ctx:
-    def __init__(self, ip_targets=False, password=PASSWORD):
-        self.fakes = [FakePihole(password).start() for _ in range(2)]
+    def __init__(self, ip_targets=False, password=PASSWORD, nfakes=2):
+        self.fakes = [FakePihole(password).start()
+                      for _ in range(nfakes)]
         self.tmp = tempfile.mkdtemp(prefix="pihole-executor-test-")
         self.conf = os.path.join(self.tmp, "fw-target.conf")
         self.write_conf(ip_targets, password)
 
-    def write_conf(self, ip_targets=False, password=PASSWORD):
-        urls = " ".join(f.url for f in self.fakes)
+    @property
+    def urls(self):
+        return [f.url for f in self.fakes]
+
+    def write_conf(self, ip_targets=False, password=PASSWORD,
+                   urls=None, include_password=True):
+        if urls is None:
+            urls = self.urls
         with open(self.conf, "w", encoding="utf-8") as fh:
-            fh.write('PIHOLE_URLS="%s"\n' % urls)
-            fh.write('PIHOLE_PASSWORD="%s"\n' % password)
+            fh.write('PIHOLE_URLS="%s"\n' % " ".join(urls))
+            if include_password:
+                fh.write('PIHOLE_PASSWORD="%s"\n' % password)
             if ip_targets:
                 fh.write('PIHOLE_IP_TARGETS=1\n')
+            fh.write('UNRELATED_KEY="ignored"\n')
 
     def run(self, *args):
         env = dict(os.environ)
         env["ACTIVEBAN_TARGET_CONF"] = self.conf
-        env["ACTIVEBAN_PIHOLE_BAN_CMD"] = os.path.abspath(BAN)
-        env["ACTIVEBAN_PIHOLE_RELEASE_CMD"] = os.path.abspath(RELEASE)
         proc = subprocess.run([sys.executable, EXECUTOR] + list(args),
                               capture_output=True, text=True, env=env,
                               timeout=60)
@@ -56,6 +271,19 @@ class Ctx:
             except ValueError:
                 payload = None
         return proc.returncode, payload, proc.stdout, proc.stderr
+
+    def ban(self, units=None, target_type="mac", target=MAC,
+            ttl="21600"):
+        if units is None:
+            units = self.urls
+        return self.run("ban", target_type, target, ttl,
+                        "--units", json.dumps(units))
+
+    def release(self, units=None, target_type="mac", target=MAC):
+        if units is None:
+            units = self.urls
+        return self.run("release", target_type, target,
+                        "--units", json.dumps(units))
 
     def check(self):
         return self.run("check")
@@ -74,118 +302,518 @@ def check(name, cond, detail=""):
                        (" -- " + detail) if (detail and not cond) else ""))
 
 
-def targets_of(payload):
-    return {(t["type"], t["value"]) for t in payload.get("targets", [])}
+def results_of(payload):
+    return [(r["unit"], r["success"]) for r in payload.get("results", [])]
 
 
-# ---------------------------------------------------------------- check
-def test_check_no_group_is_empty_ok():
+def unit_of(payload, url):
+    for u in payload.get("units", []):
+        if u["unit"] == url:
+            return u
+    return None
+
+
+def targets_of(unit):
+    return {(t["type"], t["value"], t["effective"])
+            for t in unit.get("targets", [])}
+
+
+def banned(fake, client=MAC):
+    gid = fake.group_id(GROUP)
+    entry = fake.client_entry(client)
+    return gid is not None and entry is not None \
+        and entry["groups"] == [gid]
+
+
+# ------------------------------------------------------------- ban/release
+def test_release_before_ban_is_success():
     ctx = Ctx()
     try:
-        # An unmanaged client exists; no ban group anywhere yet.
-        for f in ctx.fakes:
-            f.clients.append({"client": OTHER_MAC, "comment": "",
-                              "groups": [0]})
-        rc, payload, _out, err = ctx.check()
-        check("check no-group rc=0", rc == 0, err)
-        check("check no-group status ok, empty targets",
-              payload["status"] == "ok" and payload["targets"] == []
-              and payload["partial_targets"] == [])
-        check("check no-group group_present false on both",
-              [i["group_present"] for i in payload["instances"]]
-              == [False, False])
+        rc, payload, _o, err = ctx.release()
+        check("release-before-ban rc=0 ok", rc == 0
+              and payload["status"] == "ok", err)
+        check("release-before-ban results both true",
+              results_of(payload) == [(u, True) for u in ctx.urls])
+        check("release-before-ban creates nothing",
+              all(f.client_entry(MAC) is None for f in ctx.fakes))
     finally:
         ctx.close()
 
 
-def test_check_both_sides_consistent():
+def test_ban_applies_to_both_units_and_verifies():
     ctx = Ctx()
     try:
-        rc, payload, _o, err = ctx.run("ban", "mac", MAC, "21600")
-        check("executor ban mac rc=0", rc == 0, err)
-        # Unmanaged client on both sides must not be reported.
+        rc, payload, _o, err = ctx.ban()
+        check("ban rc=0 ok", rc == 0 and payload["status"] == "ok",
+              err)
+        check("ban payload names op/target",
+              payload["op"] == "ban"
+              and payload["target_type"] == "mac"
+              and payload["target"] == MAC)
+        check("ban results both true in request order",
+              results_of(payload) == [(u, True) for u in ctx.urls])
+        for i, f in enumerate(ctx.fakes):
+            gid = f.group_id(GROUP)
+            check("ban unit %d: group created" % i, gid is not None)
+            check("ban unit %d: client exclusively in group" % i,
+                  banned(f))
+            regex = [d for d in f.domains if d["domain"] == ".*"]
+            check("ban unit %d: deny-all regex in group" % i,
+                  len(regex) == 1 and regex[0]["groups"] == [gid]
+                  and regex[0]["enabled"])
+    finally:
+        ctx.close()
+
+
+def test_ban_single_unit_leaves_other_untouched():
+    ctx = Ctx()
+    try:
+        rc, payload, _o, err = ctx.ban(units=[ctx.urls[0]])
+        check("ban one unit rc=0", rc == 0, err)
+        check("ban one unit: only that unit in results",
+              results_of(payload) == [(ctx.urls[0], True)])
+        check("ban one unit: banned there, untouched elsewhere",
+              banned(ctx.fakes[0])
+              and ctx.fakes[1].client_entry(MAC) is None
+              and ctx.fakes[1].group_id(GROUP) is None)
+        rc, payload, _o, err = ctx.check()
+        check("check after one-unit ban rc=0 ok",
+              rc == 0 and payload["status"] == "ok", err)
+        check("check: target only on the banned unit",
+              targets_of(unit_of(payload, ctx.urls[0]))
+              == {("mac", MAC, True)}
+              and targets_of(unit_of(payload, ctx.urls[1])) == set())
+    finally:
+        ctx.close()
+
+
+def test_ban_idempotent():
+    ctx = Ctx()
+    try:
+        rc1, _p, _o, _e = ctx.ban()
+        rc2, _p, _o, err = ctx.ban()
+        check("ban twice rc=0", rc1 == 0 and rc2 == 0, err)
+        check("ban twice: still one client entry per unit",
+              all(len(f.clients) == 1 for f in ctx.fakes))
+    finally:
+        ctx.close()
+
+
+def test_release_removes_from_both_and_idempotent():
+    ctx = Ctx()
+    try:
+        ctx.ban()
+        rc, payload, _o, err = ctx.release()
+        check("release rc=0 ok", rc == 0
+              and payload["status"] == "ok", err)
+        check("release: client entry gone on both",
+              all(f.client_entry(MAC) is None for f in ctx.fakes))
+        rc2, _p, _o, err2 = ctx.release()
+        check("release twice rc=0", rc2 == 0, err2)
+    finally:
+        ctx.close()
+
+
+def test_ban_partial_one_unit_down_no_rollback():
+    ctx = Ctx()
+    try:
+        ctx.fakes[1].stop()
+        rc, payload, _o, _e = ctx.ban()
+        check("ban one-down rc=1 partial",
+              rc == 1 and payload["status"] == "partial")
+        check("ban one-down: survivor true, down unit false",
+              results_of(payload) == [(ctx.urls[0], True),
+                                      (ctx.urls[1], False)])
+        check("ban one-down: survivor NOT rolled back",
+              banned(ctx.fakes[0]))
+    finally:
+        ctx.close()
+
+
+def test_ban_partial_write_failure_no_rollback():
+    ctx = Ctx()
+    try:
+        ctx.fakes[1].fail.add(("POST", "/api/clients"))
+        rc, payload, _o, _e = ctx.ban()
+        check("ban write-failure rc=1 partial",
+              rc == 1 and payload["status"] == "partial")
+        check("ban write-failure: results split per unit",
+              results_of(payload) == [(ctx.urls[0], True),
+                                      (ctx.urls[1], False)])
+        check("ban write-failure: survivor stays banned",
+              banned(ctx.fakes[0]))
+        check("ban write-failure: failing unit has no client",
+              ctx.fakes[1].client_entry(MAC) is None)
+    finally:
+        ctx.close()
+
+
+def test_release_partial_one_unit_down_no_reroll():
+    ctx = Ctx()
+    try:
+        rc, _p, _o, err = ctx.ban()
+        assert rc == 0, err
+        ctx.fakes[1].stop()
+        rc, payload, _o, _e = ctx.release()
+        check("release one-down rc=1 partial",
+              rc == 1 and payload["status"] == "partial")
+        check("release one-down: survivor true, down unit false",
+              results_of(payload) == [(ctx.urls[0], True),
+                                      (ctx.urls[1], False)])
+        check("release one-down: survivor stays released",
+              ctx.fakes[0].client_entry(MAC) is None)
+    finally:
+        ctx.close()
+
+
+def test_unknown_unit_fails_only_itself():
+    ctx = Ctx()
+    try:
+        rc, payload, _o, _e = ctx.ban(
+            units=[ctx.urls[0], UNKNOWN_UNIT, ctx.urls[1]])
+        check("ban unknown-unit mix rc=1 partial",
+              rc == 1 and payload["status"] == "partial")
+        check("ban unknown-unit mix: only the unknown is false",
+              results_of(payload) == [(ctx.urls[0], True),
+                                      (UNKNOWN_UNIT, False),
+                                      (ctx.urls[1], True)])
+        check("ban unknown-unit mix: known units still banned",
+              all(banned(f) for f in ctx.fakes))
+        rc, payload, _o, _e = ctx.release(units=[UNKNOWN_UNIT])
+        check("release unknown-unit only rc=1 failed",
+              rc == 1 and payload["status"] == "failed"
+              and results_of(payload) == [(UNKNOWN_UNIT, False)])
+        check("release unknown-unit only: bans untouched",
+              all(banned(f) for f in ctx.fakes))
+    finally:
+        ctx.close()
+
+
+def test_bad_password_fails_per_unit_cleanly():
+    ctx = Ctx()
+    try:
+        ctx.write_conf(password="wrong-password")
+        rc, payload, out, err = ctx.ban()
+        check("bad password rc=1 failed",
+              rc == 1 and payload["status"] == "failed")
+        check("bad password: both units false",
+              results_of(payload) == [(u, False) for u in ctx.urls])
+        check("bad password: no state anywhere",
+              all(f.client_entry(MAC) is None for f in ctx.fakes))
+        check("bad password: password not leaked",
+              "wrong-password" not in out
+              and "wrong-password" not in err)
+    finally:
+        ctx.close()
+
+
+def test_preexisting_client_entry_is_taken_over():
+    ctx = Ctx()
+    try:
+        for f in ctx.fakes:
+            f.clients.append({"client": MAC, "comment": "hand note",
+                              "groups": [0]})
+        rc, _p, _o, err = ctx.ban()
+        check("takeover ban rc=0", rc == 0, err)
+        ok = True
+        for f in ctx.fakes:
+            entry = f.client_entry(MAC)
+            ok = ok and banned(f) and entry["comment"] == "hand note"
+        check("takeover: exclusive group, comment preserved", ok)
+        rc, _p, _o, err = ctx.release()
+        check("takeover release rc=0", rc == 0, err)
+        check("takeover release: entry deleted",
+              all(f.client_entry(MAC) is None for f in ctx.fakes))
+    finally:
+        ctx.close()
+
+
+def test_release_preserves_other_groups():
+    ctx = Ctx()
+    try:
+        for f in ctx.fakes:
+            gid = f.add_group(GROUP)
+            other = f.add_group("other")
+            f.domains.append({"domain": ".*", "comment": "activeban",
+                              "groups": [gid], "enabled": True, "id": 1,
+                              "type": "deny", "kind": "regex"})
+            f.clients.append({"client": MAC, "comment": "",
+                              "groups": [gid, other]})
+        rc, _p, _o, err = ctx.release()
+        check("mixed-groups release rc=0", rc == 0, err)
+        ok = True
+        for f in ctx.fakes:
+            entry = f.client_entry(MAC)
+            ok = ok and entry is not None \
+                and entry["groups"] == [f.group_id("other")]
+        check("mixed-groups release: other group preserved", ok)
+    finally:
+        ctx.close()
+
+
+# ------------------------------------------------------- argument handling
+def test_bad_arguments_no_physical_operation():
+    ctx = Ctx()
+    try:
+        units = json.dumps(ctx.urls)
+        cases = [
+            ("bad mac", ("ban", "mac", "not-a-mac", "21600",
+                         "--units", units)),
+            ("ban missing ttl", ("ban", "mac", MAC,
+                                 "--units", units)),
+            ("ban non-numeric ttl", ("ban", "mac", MAC, "abc",
+                                     "--units", units)),
+            ("ban zero ttl", ("ban", "mac", MAC, "0",
+                              "--units", units)),
+            ("ban missing --units", ("ban", "mac", MAC, "21600")),
+            ("release extra arg", ("release", "mac", MAC, "21600",
+                                   "--units", units)),
+            ("release missing --units", ("release", "mac", MAC)),
+            ("bad target type", ("ban", "host", MAC, "21600",
+                                 "--units", units)),
+            ("unknown operation", ("frobnicate",)),
+            ("check extra arg", ("check", "extra")),
+            ("no arguments", ()),
+        ]
+        for name, args in cases:
+            rc, payload, _o, _e = ctx.run(*args)
+            check("%s rc=64 failed JSON" % name,
+                  rc == 64 and payload is not None
+                  and payload["status"] == "failed")
+        check("bad arguments: nothing created on either unit",
+              all(f.client_entry(MAC) is None
+                  and f.group_id(GROUP) is None for f in ctx.fakes))
+    finally:
+        ctx.close()
+
+
+def test_bad_units_no_physical_operation():
+    ctx = Ctx()
+    try:
+        bad = ["[]", json.dumps([ctx.urls[0], ctx.urls[0]]),
+               "not-json", json.dumps(ctx.urls[0]),
+               json.dumps([ctx.urls[0], 42]), json.dumps([""]),
+               json.dumps([None])]
+        for raw in bad:
+            rc, payload, _o, _e = ctx.run(
+                "ban", "mac", MAC, "21600", "--units", raw)
+            check("ban --units %r rc=64 failed" % raw,
+                  rc == 64 and payload["status"] == "failed"
+                  and payload["results"] == [])
+            rc, payload, _o, _e = ctx.run(
+                "release", "mac", MAC, "--units", raw)
+            check("release --units %r rc=64 failed" % raw,
+                  rc == 64 and payload["status"] == "failed")
+        check("bad --units: nothing created on either unit",
+              all(f.client_entry(MAC) is None
+                  and f.group_id(GROUP) is None for f in ctx.fakes))
+    finally:
+        ctx.close()
+
+
+def test_trailing_slash_url_is_the_unit_id():
+    ctx = Ctx()
+    try:
+        urls = [u + "/" for u in ctx.urls]
+        ctx.write_conf(urls=urls)
+        rc, payload, _o, err = ctx.ban(units=urls)
+        check("trailing-slash unit ids ban rc=0", rc == 0, err)
+        check("trailing-slash unit ids echoed exactly in results",
+              results_of(payload) == [(u, True) for u in urls])
+        rc, payload, _o, err = ctx.check()
+        check("trailing-slash unit ids echoed exactly in check",
+              rc == 0
+              and [u["unit"] for u in payload["units"]] == urls, err)
+        # The slash-less form is a different (unknown) unit id.
+        rc, payload, _o, _e = ctx.release(units=[ctx.urls[0]])
+        check("slash-less form is unknown unit, ban untouched",
+              rc == 1 and payload["status"] == "failed"
+              and banned(ctx.fakes[0]))
+    finally:
+        ctx.close()
+
+
+# ------------------------------------------------------------ configuration
+def test_zero_units_is_configuration_error():
+    ctx = Ctx()
+    try:
+        ctx.write_conf(urls=[])
+        rc, payload, _o, _e = ctx.check()
+        check("zero units check rc=4 unknown, units empty",
+              rc == 4 and payload["status"] == "unknown"
+              and payload["op"] == "check"
+              and payload["units"] == [])
+        rc, payload, _o, _e = ctx.ban()
+        check("zero units ban rc=1 failed, requested units false",
+              rc == 1 and payload["status"] == "failed"
+              and results_of(payload) == [(u, False)
+                                          for u in ctx.urls])
+        check("zero units ban: nothing created",
+              all(f.client_entry(MAC) is None for f in ctx.fakes))
+    finally:
+        ctx.close()
+
+
+def test_duplicate_url_is_configuration_error():
+    ctx = Ctx()
+    try:
+        for urls in ([ctx.urls[0], ctx.urls[0]],
+                     [ctx.urls[0], ctx.urls[0] + "/"]):
+            ctx.write_conf(urls=urls)
+            rc, payload, _o, _e = ctx.check()
+            check("duplicate url %r check rc=4 unknown" % (urls,),
+                  rc == 4 and payload["status"] == "unknown"
+                  and [(u["unit"], u["success"])
+                       for u in payload["units"]]
+                  == [(ctx.urls[0], False)])
+            rc, payload, _o, _e = ctx.ban(units=[ctx.urls[0]])
+            check("duplicate url ban rc=1 failed, no operation",
+                  rc == 1 and payload["status"] == "failed"
+                  and ctx.fakes[0].client_entry(MAC) is None
+                  and ctx.fakes[0].group_id(GROUP) is None)
+    finally:
+        ctx.close()
+
+
+def test_missing_password_and_missing_config():
+    ctx = Ctx()
+    try:
+        ctx.write_conf(include_password=False)
+        rc, payload, _o, _e = ctx.check()
+        check("missing password check rc=4 unknown, units named false",
+              rc == 4 and payload["status"] == "unknown"
+              and [(u["unit"], u["success"])
+                   for u in payload["units"]]
+              == [(u, False) for u in ctx.urls])
+        rc, payload, _o, _e = ctx.ban()
+        check("missing password ban rc=1 failed",
+              rc == 1 and payload["status"] == "failed"
+              and all(f.client_entry(MAC) is None
+                      for f in ctx.fakes))
+        os.unlink(ctx.conf)
+        rc, payload, _o, _e = ctx.check()
+        check("missing config check rc=4 unknown, units empty",
+              rc == 4 and payload["status"] == "unknown"
+              and payload["units"] == [])
+    finally:
+        ctx.close()
+
+
+# ------------------------------------------------------------------- check
+def test_check_no_group_is_empty_ok():
+    ctx = Ctx()
+    try:
         for f in ctx.fakes:
             f.clients.append({"client": OTHER_MAC, "comment": "",
                               "groups": [0]})
         rc, payload, _o, err = ctx.check()
-        check("check consistent rc=0", rc == 0, err)
-        check("check consistent targets = banned mac only",
-              targets_of(payload) == {("mac", MAC)})
-        check("check consistent partial empty",
-              payload["partial_targets"] == [])
+        check("check no-group rc=0 ok", rc == 0
+              and payload["status"] == "ok"
+              and payload["op"] == "check", err)
+        check("check no-group: both units success, empty targets",
+              [(u["unit"], u["success"], u["targets"])
+               for u in payload["units"]]
+              == [(u, True, []) for u in ctx.urls])
     finally:
         ctx.close()
 
 
-def test_check_partial_one_side_only():
+def test_check_both_units_consistent():
     ctx = Ctx()
     try:
-        rc, _p, _o, err = ctx.run("ban", "mac", MAC, "21600")
+        rc, _p, _o, err = ctx.ban()
         assert rc == 0, err
-        # Simulate split state: entry vanished on instance 1.
+        for f in ctx.fakes:
+            f.clients.append({"client": OTHER_MAC, "comment": "",
+                              "groups": [0]})
+        rc, payload, _o, err = ctx.check()
+        check("check consistent rc=0 ok", rc == 0
+              and payload["status"] == "ok", err)
+        check("check consistent: banned mac effective on both units, "
+              "unmanaged client not reported",
+              all(targets_of(unit_of(payload, u))
+                  == {("mac", MAC, True)} for u in ctx.urls))
+    finally:
+        ctx.close()
+
+
+def test_check_split_state_reported_per_unit():
+    ctx = Ctx()
+    try:
+        rc, _p, _o, err = ctx.ban()
+        assert rc == 0, err
         ctx.fakes[1].clients = [
             c for c in ctx.fakes[1].clients
             if c["client"].lower() != MAC.lower()]
         rc, payload, _o, err = ctx.check()
-        check("check partial rc=0 (both read)", rc == 0, err)
-        check("check partial not in targets",
-              targets_of(payload) == set())
-        partial = payload["partial_targets"]
-        check("check partial lists the mac once",
-              len(partial) == 1 and partial[0]["type"] == "mac"
-              and partial[0]["value"] == MAC)
-        check("check partial present/missing instances named",
-              partial[0]["present_on"] == [ctx.fakes[0].url]
-              and partial[0]["exclusive_on"] == [ctx.fakes[0].url]
-              and partial[0]["missing_on"] == [ctx.fakes[1].url]
-              and partial[0]["unreachable_on"] == [])
+        check("check split rc=0 ok (both units read)",
+              rc == 0 and payload["status"] == "ok", err)
+        check("check split: present on unit 0, absent on unit 1",
+              targets_of(unit_of(payload, ctx.urls[0]))
+              == {("mac", MAC, True)}
+              and targets_of(unit_of(payload, ctx.urls[1])) == set())
     finally:
         ctx.close()
 
 
-def test_check_partial_non_exclusive():
+def test_check_non_exclusive_is_effective_false():
     ctx = Ctx()
     try:
-        rc, _p, _o, err = ctx.run("ban", "mac", MAC, "21600")
+        rc, _p, _o, err = ctx.ban()
         assert rc == 0, err
-        # One side keeps another group too: allow entries there can
-        # defeat the deny-all, so it is not confirmed enforced.
         f = ctx.fakes[1]
         other = f.add_group("other")
         f.client_entry(MAC)["groups"].append(other)
         rc, payload, _o, err = ctx.check()
-        check("check non-exclusive rc=0", rc == 0, err)
-        check("check non-exclusive is partial, not target",
-              targets_of(payload) == set()
-              and len(payload["partial_targets"]) == 1
-              and payload["partial_targets"][0]["present_on"]
-              == [ctx.fakes[0].url, ctx.fakes[1].url]
-              and payload["partial_targets"][0]["exclusive_on"]
-              == [ctx.fakes[0].url])
+        check("check non-exclusive rc=0 ok", rc == 0, err)
+        check("check non-exclusive: effective true/false per unit",
+              targets_of(unit_of(payload, ctx.urls[0]))
+              == {("mac", MAC, True)}
+              and targets_of(unit_of(payload, ctx.urls[1]))
+              == {("mac", MAC, False)})
     finally:
         ctx.close()
 
 
-def test_check_unreachable_is_unknown():
+def test_check_other_type_client_not_a_target():
     ctx = Ctx()
     try:
-        rc, _p, _o, err = ctx.run("ban", "mac", MAC, "21600")
+        rc, _p, _o, err = ctx.ban()
         assert rc == 0, err
-        down_url = ctx.fakes[1].url
+        f = ctx.fakes[0]
+        gid = f.group_id(GROUP)
+        f.clients.append({"client": "hand-placed-host", "comment": "",
+                          "groups": [gid]})
+        rc, payload, _o, err = ctx.check()
+        check("check other-type rc=0 ok", rc == 0, err)
+        unit = unit_of(payload, ctx.urls[0])
+        check("check other-type: not in targets",
+              targets_of(unit) == {("mac", MAC, True)})
+        check("check other-type: kept as other_targets diagnostic",
+              unit["other_targets"] == [
+                  {"type": "other", "value": "hand-placed-host",
+                   "effective": True}])
+    finally:
+        ctx.close()
+
+
+def test_check_one_unit_unreachable_is_unknown_partial():
+    ctx = Ctx()
+    try:
+        rc, _p, _o, err = ctx.ban()
+        assert rc == 0, err
+        down_url = ctx.urls[1]
         ctx.fakes[1].stop()
         rc, payload, out, err = ctx.check()
-        check("check unreachable rc=4", rc == 4)
-        check("check unreachable status unknown, targets empty",
-              payload["status"] == "unknown"
-              and payload["targets"] == [])
-        check("check unreachable instance named",
-              [u["instance"] for u in payload["unreachable_instances"]]
-              == [down_url])
-        partial = payload["partial_targets"]
-        check("check unreachable observed state still reported",
-              len(partial) == 1 and partial[0]["value"] == MAC
-              and partial[0]["present_on"] == [ctx.fakes[0].url]
-              and partial[0]["unreachable_on"] == [down_url])
+        check("check unreachable rc=4 unknown",
+              rc == 4 and payload["status"] == "unknown")
+        up = unit_of(payload, ctx.urls[0])
+        down = unit_of(payload, down_url)
+        check("check unreachable: readable unit still reports target",
+              up["success"] is True
+              and targets_of(up) == {("mac", MAC, True)})
+        check("check unreachable: down unit success false, no targets",
+              down["success"] is False and "targets" not in down)
         check("check unreachable: password not leaked",
               PASSWORD not in out and PASSWORD not in err)
     finally:
@@ -197,8 +825,11 @@ def test_check_bad_password_is_unknown_not_empty():
     try:
         ctx.write_conf(password="wrong-password")
         rc, payload, out, err = ctx.check()
-        check("check bad-password rc=4 unknown",
-              rc == 4 and payload["status"] == "unknown")
+        check("check bad-password rc=4 unknown, both units false",
+              rc == 4 and payload["status"] == "unknown"
+              and [(u["unit"], u["success"])
+                   for u in payload["units"]]
+              == [(u, False) for u in ctx.urls])
         check("check bad-password: password not leaked",
               "wrong-password" not in out
               and "wrong-password" not in err)
@@ -206,21 +837,32 @@ def test_check_bad_password_is_unknown_not_empty():
         ctx.close()
 
 
-# ------------------------------------------------------------- ip targets
-def test_ip_disabled_is_not_applicable():
-    ctx = Ctx(ip_targets=False)
+# --------------------------------------------------------------- ip targets
+def test_ip_disabled_ban_not_applicable_release_ungated():
+    ctx = Ctx(ip_targets=True)
     try:
-        rc, payload, _o, _e = ctx.run("ban", "ip", IP_TARGET, "21600")
-        check("ip ban disabled rc=3 not_applicable",
-              rc == 3 and payload["status"] == "not_applicable")
-        check("ip ban disabled creates nothing",
+        rc, _p, _o, err = ctx.ban(target_type="ip", target=IP_TARGET)
+        assert rc == 0, err
+        ctx.write_conf(ip_targets=False)
+        rc, payload, _o, _e = ctx.ban(target_type="ip",
+                                      target=IP_TARGET)
+        check("ip ban disabled rc=3 not_applicable, no results",
+              rc == 3 and payload["status"] == "not_applicable"
+              and "results" not in payload)
+        # Release is never gated: disabling the flag must not strand
+        # the existing IP ban.
+        rc, payload, _o, err = ctx.release(target_type="ip",
+                                           target=IP_TARGET)
+        check("ip release works while flag disabled",
+              rc == 0 and payload["status"] == "ok", err)
+        check("ip release while disabled: entry gone on both",
               all(f.client_entry(IP_TARGET) is None
                   for f in ctx.fakes))
-        # Release is never gated by the flag (R10 rule): turning it
-        # off must not strand an existing IP ban.
-        rc, payload, _o, _e = ctx.run("release", "ip", IP_TARGET)
-        check("ip release works even when flag disabled",
-              rc == 0 and payload["status"] == "ok")
+        rc, payload, _o, _e = ctx.ban(target_type="ip",
+                                      target=IP_TARGET)
+        check("ip ban disabled creates nothing",
+              rc == 3 and all(f.client_entry(IP_TARGET) is None
+                              for f in ctx.fakes))
     finally:
         ctx.close()
 
@@ -228,36 +870,41 @@ def test_ip_disabled_is_not_applicable():
 def test_ip_enabled_ban_release_and_check():
     ctx = Ctx(ip_targets=True)
     try:
-        rc, payload, _o, err = ctx.run("ban", "ip", IP_TARGET, "21600")
-        check("ip ban enabled rc=0", rc == 0, err)
-        ok = True
-        for f in ctx.fakes:
-            gid = f.group_id(GROUP)
-            entry = f.client_entry(IP_TARGET)
-            ok = ok and entry is not None and entry["groups"] == [gid]
-        check("ip ban: ip client exclusively in ban group on both", ok)
-        rc, _p, _o, err = ctx.run("ban", "ip", IP_TARGET, "21600")
+        rc, payload, _o, err = ctx.ban(target_type="ip",
+                                       target=IP_TARGET)
+        check("ip ban enabled rc=0 ok", rc == 0
+              and payload["status"] == "ok", err)
+        check("ip ban: ip client exclusively in ban group on both",
+              all(banned(f, IP_TARGET) for f in ctx.fakes))
+        rc, _p, _o, err = ctx.ban(target_type="ip", target=IP_TARGET)
         check("ip ban idempotent rc=0", rc == 0, err)
 
         rc, payload, _o, err = ctx.check()
-        check("check reports ip target as type ip",
-              rc == 0 and targets_of(payload) == {("ip", IP_TARGET)})
+        check("check reports ip target effective on both units",
+              rc == 0 and all(
+                  targets_of(unit_of(payload, u))
+                  == {("ip", IP_TARGET, True)} for u in ctx.urls),
+              err)
 
-        # Disabling the flag must not hide the existing ban.
         ctx.write_conf(ip_targets=False)
         rc, payload, _o, err = ctx.check()
         check("check still reports ip target while disabled",
-              rc == 0 and targets_of(payload) == {("ip", IP_TARGET)})
+              rc == 0 and all(
+                  targets_of(unit_of(payload, u))
+                  == {("ip", IP_TARGET, True)} for u in ctx.urls),
+              err)
         ctx.write_conf(ip_targets=True)
 
-        rc, payload, _o, err = ctx.run("release", "ip", IP_TARGET)
+        rc, _p, _o, err = ctx.release(target_type="ip",
+                                      target=IP_TARGET)
         check("ip release enabled rc=0", rc == 0, err)
         check("ip release: entry gone on both",
               all(f.client_entry(IP_TARGET) is None
                   for f in ctx.fakes))
         rc, payload, _o, err = ctx.check()
         check("check empty after ip release",
-              rc == 0 and payload["targets"] == [])
+              rc == 0 and all(unit_of(payload, u)["targets"] == []
+                              for u in ctx.urls))
     finally:
         ctx.close()
 
@@ -267,8 +914,12 @@ def test_ip_bad_values_rejected():
     try:
         for bad in ("192.168.20.0/24", "not-an-ip", "127.0.0.1",
                     "169.254.1.1"):
-            rc, payload, _o, _e = ctx.run("ban", "ip", bad, "21600")
-            check("ip ban %r rc=64" % bad, rc == 64)
+            rc, payload, _o, _e = ctx.ban(target_type="ip",
+                                          target=bad)
+            check("ip ban %r rc=64 failed" % bad,
+                  rc == 64 and payload["status"] == "failed")
+        check("ip bad values: nothing created",
+              all(f.group_id(GROUP) is None for f in ctx.fakes))
     finally:
         ctx.close()
 

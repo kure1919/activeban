@@ -1,59 +1,484 @@
 #!/usr/bin/env python3
-# activeban executor: Pi-hole DNS ban (independent-executor contract).
+# activeban executor: Pi-hole v6 DNS ban (Unit interface).
 #
-# Contract:  activeban-pihole ban|release mac <MAC> [ttl_seconds]
-#            activeban-pihole ban|release ip <IP> [ttl_seconds]
-#            activeban-pihole check
-# Exit codes: 0 = success, 3 = not applicable, 4 = unknown,
-#             other = failure. Last stdout line is machine-readable JSON.
+# Each configured Pi-hole instance is one independent Unit; the unit
+# id is the instance's PIHOLE_URLS entry itself (stable and unique --
+# a duplicated URL is a configuration error). Units are operated and
+# reported independently: partial success is never hidden and there
+# is NO cross-instance rollback. If one instance bans and another
+# fails, the successful unit reports success and the failed one does
+# not; the daemon owns retry/reconciliation per unit.
 #
-# This wrapper delegates to the existing Pi-hole pair scripts
-# (activeban-ban-pihole / activeban-release-pihole), which own the
-# pair-internal consistency discipline: all configured instances are
-# updated, partial failure rolls back inside the pair, and the
-# verdict comes from re-reading the post-state. That discipline is
-# unchanged by the independent-executor redesign. Config reading
-# (fw-target.conf PIHOLE_* keys) and API authentication likewise live
-# in the pair; this wrapper holds no credential.
+# Contract (last stdout line is machine-readable JSON):
+#   activeban-pihole check
+#     -> {"status": "ok"|"unknown", "op": "check",
+#         "units": [{"unit": <url>, "success": true,
+#                    "targets": [{"type": "mac"|"ip", "value": ...,
+#                                 "effective": bool}, ...],
+#                    "other_targets": [...]},
+#                   {"unit": <url>, "success": false,
+#                    "error": ...}]}
+#        exit 0 = every unit read, 4 = unknown (some unit unreadable,
+#        no units configured, or configuration unreadable). A unit
+#        that could be read still reports its targets even when
+#        another unit is unknown. Zero configured units is a
+#        configuration error (unknown), never a healthy empty set.
+#   activeban-pihole ban mac|ip <target> <ttl> --units '["<url>",...]'
+#   activeban-pihole release mac|ip <target> --units '["<url>",...]'
+#     -> {"status": "ok"|"partial"|"failed"|"not_applicable",
+#         "op": ..., "target_type": ..., "target": ...,
+#         "results": [{"unit": <url>, "success": bool}, ...]}
+#        exit 0 = all requested units succeeded, 1 = partial/failed,
+#        3 = not applicable (ban ip without PIHOLE_IP_TARGETS; no
+#        "results" then). An unknown unit id fails only that unit;
+#        the others still execute. Empty/duplicate/malformed --units
+#        or bad arguments: no physical operation, status "failed",
+#        exit 64. TTL is accepted and ignored (daemon owns expiry).
 #
-# check delegates to the pair's check mode, which reads the managed
-# set (clients in the ban group) back from every instance:
-#   {"status": "ok", "targets": [...], "partial_targets": [...],
-#    "other_targets": [...], "instances": [...]}
-# "targets" are confirmed exclusively in the ban group on ALL
-# instances; "partial_targets" are managed on some instance but not
-# confirmed everywhere (present_on / exclusive_on / missing_on /
-# unreachable_on name the instance URLs) and are deliberately NOT in
-# "targets", so a reconciler re-bans a desired partial target (the
-# pair then repairs every instance) instead of assuming it enforced.
-# Clients outside the ban group are unmanaged and never reported; a
-# missing ban group is zero managed targets, not an error. If any
-# instance cannot be read the result is status "unknown", exit 4,
-# targets empty, with the observed partial state and
-# "unreachable_instances" still reported -- never a fake empty set.
+# check targets are the clients in the ban group on that instance.
+# "effective" is true only when the client is exclusively in the ban
+# group; a client also in another group is reported with
+# effective:false (allow entries there can defeat the deny-all), so
+# the daemon can re-ban to repair or release it. Clients keyed by
+# neither MAC nor IP (hostname/subnet entries placed by hand) are not
+# targets; they are reported per unit under "other_targets" as a
+# diagnostic. Clients outside the ban group are unmanaged and never
+# reported; a missing ban group is zero managed targets on that
+# unit, not an error. check reports IP targets whether or not
+# PIHOLE_IP_TARGETS is on, so existing IP bans stay visible.
 #
-# IP targets (DNS-only, keyed by the source IP Pi-hole sees) work
-# only when the operator has explicitly enabled them with
-# PIHOLE_IP_TARGETS=1 in fw-target.conf; otherwise ban/release ip
-# return not_applicable (exit 3), never success. Enable it only
-# after confirming each such IP is a single terminal's source
-# address as seen by Pi-hole: banning a shared source (NAT/router
-# aggregating many devices) DNS-blocks everything behind it. check
-# reports IP targets (type "ip") whether or not the flag is on, so
-# existing IP bans stay visible. TTL is accepted and ignored
-# (daemon owns expiry), as with the pair.
+# Mechanism (Pi-hole v6 REST API, FTL):
+#   A dedicated group (default name "activeban-banned") carries a
+#   single deny-regex entry ".*" and nothing else. Pi-hole's group
+#   rules make this a total DNS block for a client assigned to ONLY
+#   that group:
+#     - Group Default (id 0) applies automatically only to clients
+#       that are not a member of any other group, so assigning the
+#       client exclusively to the ban group removes every normal
+#       adlist/allowlist from its view.
+#     - Allow entries take precedence over deny entries in Pi-hole,
+#       so the client must not stay in any group that carries allow
+#       entries; exclusive assignment is what makes the deny-all
+#       regex airtight.
+#   Ban     = ensure group + deny-all entry exist, then set the
+#             client's groups to exactly [ban group] (creating the
+#             client entry, keyed by MAC, when absent).
+#   Release = remove the client from the ban group; when the ban
+#             group was its only group, the client entry is deleted,
+#             which returns the device to the implicit Default group.
+#   This executor therefore OWNS the Pi-hole client entry for any
+#   MAC it bans, and the ".*" deny/regex entry. Do not hand-manage
+#   the same MACs or that regex entry in the Pi-hole UI.
+#
+# The verdict per unit comes from the post-state, not from HTTP
+# status codes along the way: after each change the client entry is
+# re-read and the requested group membership must be exactly in
+# effect. Both directions are idempotent (already-banned /
+# not-banned is success).
+#
+# Configuration lives in /etc/activeban/fw-target.conf (override the
+# path with ACTIVEBAN_TARGET_CONF), as PIHOLE_* keys. This script
+# PARSES the file for those keys only; it never executes it:
+#   PIHOLE_URLS      space-separated base URLs of every Pi-hole
+#                    instance, e.g.
+#                    "https://192.168.50.6:8443 https://192.168.50.5:8443"
+#                    Each URL is one unit id; duplicates (including
+#                    trailing-slash variants of the same URL) are a
+#                    configuration error.
+#   PIHOLE_PASSWORD  the Pi-hole API password used on all instances:
+#                    an application password (Settings > API) is the
+#                    right credential; the web password also works.
+#                    The same password must be valid on every
+#                    instance. If group/client writes are refused
+#                    (HTTP 403), the instance needs
+#                    webserver.api.app_sudo enabled for app-password
+#                    sessions, or use the web password instead.
+#   PIHOLE_GROUP     ban group name (default "activeban-banned")
+#   PIHOLE_CACERT    optional CA/cert file to verify the instances'
+#                    TLS certificates. Without it, https connections
+#                    are encrypted but NOT verified (Pi-hole's
+#                    built-in certificate is self-signed and issued
+#                    for "pi.hole", so it cannot verify for an IP
+#                    URL). The password is a credential: keep
+#                    fw-target.conf at mode 640 root:<daemon user>.
+#   PIHOLE_IP_TARGETS
+#                    optional, default off. Set to 1 to allow
+#                    IP-keyed client entries (DNS-only ban keyed by
+#                    the source IP Pi-hole sees). Enable ONLY after
+#                    the operator has confirmed that each such IP
+#                    is the source address of a single terminal as
+#                    seen by Pi-hole: if the address is a shared
+#                    source (a NAT/router aggregating many devices,
+#                    a shared host), banning it DNS-blocks every
+#                    device behind it. That confirmation is the
+#                    operator's; this script cannot check it.
+#                    While disabled, ban ip is not_applicable
+#                    (exit 3, never success). Release ip is never
+#                    gated: turning the flag off must not strand an
+#                    existing IP ban.
+# The password and session ids are never printed or logged.
+#
+# Notes and limits:
+# - This is DNS-layer enforcement only. It affects devices that use
+#   Pi-hole as their resolver. Traffic by literal IP address and
+#   DNS-over-HTTPS to an outside resolver are NOT stopped; the
+#   device is functionally quarantined (name resolution dies), not
+#   network-isolated.
+# - Clients are keyed by MAC. Pi-hole recognises a MAC client only
+#   for devices at most one network hop away (it learns the IP<->MAC
+#   mapping from its network table), and an IP-based client entry
+#   for the same device would take precedence over the MAC entry.
+#   Both are properties of the resolver, not of this script.
+# - IP-keyed entries (PIHOLE_IP_TARGETS=1 only) use the same
+#   exclusive-group mechanism and take precedence over a MAC entry
+#   for the same device in Pi-hole. They exist for sources Pi-hole
+#   cannot key by MAC (e.g. a router itself, one hop further away);
+#   the shared-source warning under PIHOLE_IP_TARGETS above is the
+#   precondition, not a formality.
+# - A global deadline keeps the whole run inside the daemon's
+#   command timeout even when an instance is unreachable; a unit
+#   that cannot be reached within it simply reports success:false.
 import ipaddress
 import json
 import os
 import re
-import subprocess
+import ssl
 import sys
+import time
+import urllib.error
+import urllib.request
+from urllib.parse import quote
 
-MAC_RE = re.compile(r"^([0-9A-Fa-f]{2}:){5}[0-9A-Fa-f]{2}$")
-BAN_CMD = os.environ.get("ACTIVEBAN_PIHOLE_BAN_CMD",
-                         "/usr/local/sbin/activeban-ban-pihole")
-RELEASE_CMD = os.environ.get("ACTIVEBAN_PIHOLE_RELEASE_CMD",
-                             "/usr/local/sbin/activeban-release-pihole")
+DENY_REGEX = ".*"
+ENTRY_COMMENT = "activeban"
+DEFAULT_GROUP = "activeban-banned"
+DEADLINE_SECONDS = 24.0
+REQUEST_TIMEOUT = 3.0
+START = time.monotonic()
+
+MAC_RE = re.compile(r"^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}$")
+CONF_KEY_RE = re.compile(r"^(PIHOLE_[A-Z_]+)\s*=\s*(.*)$")
+
+
+def err(msg):
+    print("activeban-pihole: %s" % msg, file=sys.stderr)
+
+
+class PiholeError(Exception):
+    def __init__(self, msg, urls=None):
+        super().__init__(msg)
+        self.urls = list(urls) if urls else []
+
+
+def load_config(path):
+    """Extract PIHOLE_* keys from a shell-style fragment without
+    executing it. Values may be bare or single/double quoted."""
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            lines = fh.read().splitlines()
+    except OSError as exc:
+        raise PiholeError("cannot read config %s: %s" % (path, exc))
+    vals = {}
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        m = CONF_KEY_RE.match(line)
+        if not m:
+            continue
+        value = m.group(2).strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        vals[m.group(1)] = value
+    return vals
+
+
+def classify_client(value):
+    """(type, normalised value) for a Pi-hole client key: "mac",
+    "ip", or "other" (hostname / subnet / anything hand-placed)."""
+    text = str(value or "").strip()
+    if MAC_RE.match(text):
+        return "mac", text.upper()
+    try:
+        return "ip", str(ipaddress.ip_address(text))
+    except ValueError:
+        return "other", text
+
+
+def _client_id(value):
+    ctype, norm = classify_client(value)
+    return ctype, norm.lower() if ctype == "other" else norm
+
+
+def ip_targets_enabled(conf):
+    return (conf.get("PIHOLE_IP_TARGETS") or "").strip().lower() \
+        in ("1", "true", "yes", "on")
+
+
+class Pihole:
+    def __init__(self, base, password, cacert):
+        self.base = base.rstrip("/")
+        self.password = password
+        self.sid = None
+        self.ctx = None
+        if self.base.startswith("https://"):
+            if cacert:
+                self.ctx = ssl.create_default_context(cafile=cacert)
+            else:
+                self.ctx = ssl.create_default_context()
+                self.ctx.check_hostname = False
+                self.ctx.verify_mode = ssl.CERT_NONE
+
+    def _timeout(self):
+        left = DEADLINE_SECONDS - (time.monotonic() - START)
+        if left <= 0:
+            raise PiholeError("deadline exceeded")
+        return max(0.5, min(REQUEST_TIMEOUT, left))
+
+    def _request(self, method, path, body=None):
+        url = self.base + path
+        data = None
+        headers = {"Accept": "application/json"}
+        if body is not None:
+            data = json.dumps(body).encode("utf-8")
+            headers["Content-Type"] = "application/json"
+        if self.sid:
+            headers["X-FTL-SID"] = self.sid
+        req = urllib.request.Request(url, data=data, headers=headers,
+                                     method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=self._timeout(),
+                                        context=self.ctx) as resp:
+                raw = resp.read()
+        except urllib.error.HTTPError as exc:
+            detail = ""
+            try:
+                parsed = json.loads(exc.read().decode("utf-8", "replace"))
+                detail = (parsed.get("error") or {}).get("message") or ""
+            except Exception:
+                detail = ""
+            raise PiholeError("HTTP %d%s" % (
+                exc.code, (": " + detail) if detail else ""))
+        except (urllib.error.URLError, OSError) as exc:
+            raise PiholeError("unreachable: %s" % (exc.reason
+                                                  if hasattr(exc, "reason")
+                                                  else exc))
+        if not raw:
+            return {}
+        try:
+            return json.loads(raw.decode("utf-8"))
+        except ValueError:
+            raise PiholeError("non-JSON response from %s" % self.base)
+
+    def login(self):
+        resp = self._request("POST", "/api/auth",
+                             {"password": self.password})
+        session = resp.get("session") or {}
+        sid = session.get("sid")
+        # Pi-hole v6 can answer a bad password with HTTP 200,
+        # "valid": true and a null sid; the sid is the real signal.
+        if not sid or not isinstance(sid, str):
+            raise PiholeError("authentication failed (no session id; "
+                              "check PIHOLE_PASSWORD)")
+        self.sid = sid
+
+    def logout(self):
+        if not self.sid:
+            return
+        try:
+            self._request("DELETE", "/api/auth")
+        except PiholeError:
+            pass
+        self.sid = None
+
+    # -- groups ------------------------------------------------------
+    def _groups(self):
+        resp = self._request("GET", "/api/groups")
+        return resp.get("groups") or []
+
+    def find_group(self, name):
+        for group in self._groups():
+            if group.get("name") == name:
+                return group.get("id")
+        return None
+
+    def ensure_group(self, name):
+        gid = self.find_group(name)
+        if gid is None:
+            self._request("POST", "/api/groups",
+                          {"name": name, "comment": ENTRY_COMMENT})
+            gid = self.find_group(name)
+            if gid is None:
+                raise PiholeError("group %r not present after creation"
+                                  % name)
+        for group in self._groups():
+            if group.get("id") == gid and not group.get("enabled", True):
+                self._request("PUT", "/api/groups/" + quote(name, safe=""),
+                              {"comment": group.get("comment") or "",
+                               "enabled": True})
+        return gid
+
+    # -- deny-all entry ----------------------------------------------
+    def _deny_regex_entries(self):
+        resp = self._request("GET", "/api/domains/deny/regex")
+        return resp.get("domains") or []
+
+    def ensure_deny_all(self, gid):
+        for entry in self._deny_regex_entries():
+            if entry.get("domain") == DENY_REGEX:
+                if list(entry.get("groups") or []) == [gid] \
+                        and entry.get("enabled", True):
+                    return
+                err("note: reassigning existing %r deny regex to group %d"
+                    % (DENY_REGEX, gid))
+                self._request(
+                    "PUT",
+                    "/api/domains/deny/regex/" + quote(DENY_REGEX, safe=""),
+                    {"comment": entry.get("comment") or ENTRY_COMMENT,
+                     "groups": [gid], "enabled": True})
+                break
+        else:
+            self._request("POST", "/api/domains/deny/regex",
+                          {"domain": DENY_REGEX, "comment": ENTRY_COMMENT,
+                           "groups": [gid], "enabled": True})
+        for entry in self._deny_regex_entries():
+            if entry.get("domain") == DENY_REGEX:
+                if list(entry.get("groups") or []) == [gid] \
+                        and entry.get("enabled", True):
+                    return
+                break
+        raise PiholeError("deny-all regex not in effect after update")
+
+    # -- clients -------------------------------------------------------
+    def _clients(self):
+        resp = self._request("GET", "/api/clients")
+        return resp.get("clients") or []
+
+    def get_client(self, client):
+        want = _client_id(client)
+        for entry in self._clients():
+            if _client_id(entry.get("client")) == want:
+                return entry
+        return None
+
+    def managed_clients(self, group_name):
+        """(group id or None, [(type, value, exclusive), ...]) for
+        clients in the ban group. A missing group is zero managed
+        targets, not an error. Unmanaged clients (not in the ban
+        group) are never returned."""
+        gid = self.find_group(group_name)
+        if gid is None:
+            return None, []
+        managed = []
+        for entry in self._clients():
+            groups = list(entry.get("groups") or [])
+            if gid not in groups:
+                continue
+            ctype, value = classify_client(entry.get("client"))
+            managed.append((ctype, value, groups == [gid]))
+        return gid, managed
+
+    def _put_client(self, stored_client, comment, groups):
+        self._request("PUT",
+                      "/api/clients/" + quote(stored_client, safe=""),
+                      {"comment": comment, "groups": groups})
+
+    def apply_ban(self, client, group_name):
+        gid = self.ensure_group(group_name)
+        self.ensure_deny_all(gid)
+        entry = self.get_client(client)
+        if entry is not None and list(entry.get("groups") or []) == [gid]:
+            return
+        if entry is not None:
+            self._put_client(entry["client"],
+                             entry.get("comment") or ENTRY_COMMENT, [gid])
+        else:
+            self._request("POST", "/api/clients",
+                          {"client": client, "comment": ENTRY_COMMENT,
+                           "groups": [gid]})
+        after = self.get_client(client)
+        if after is None or list(after.get("groups") or []) != [gid]:
+            raise PiholeError(
+                "post-state check failed: client not exclusively "
+                "in ban group")
+
+    def apply_release(self, client, group_name):
+        gid = self.find_group(group_name)
+        entry = self.get_client(client)
+        if entry is None:
+            return
+        groups = list(entry.get("groups") or [])
+        if gid is None or gid not in groups:
+            return
+        rest = [g for g in groups if g != gid]
+        if rest:
+            self._put_client(entry["client"],
+                             entry.get("comment") or ENTRY_COMMENT, rest)
+        else:
+            self._request("DELETE",
+                          "/api/clients/" + quote(entry["client"], safe=""))
+        after = self.get_client(client)
+        if after is not None and gid in list(after.get("groups") or []):
+            raise PiholeError(
+                "post-state check failed: client still in ban group")
+
+
+def run_on(url, password, cacert, client, group_name, action):
+    try:
+        ph = Pihole(url, password, cacert)
+    except Exception as exc:  # e.g. unreadable PIHOLE_CACERT
+        raise PiholeError("cannot initialise client: %s" % exc)
+    try:
+        ph.login()
+        if action == "ban":
+            ph.apply_ban(client, group_name)
+        else:
+            ph.apply_release(client, group_name)
+    finally:
+        ph.logout()
+
+
+def run_check_on(url, password, cacert, group_name):
+    try:
+        ph = Pihole(url, password, cacert)
+    except Exception as exc:  # e.g. unreadable PIHOLE_CACERT
+        raise PiholeError("cannot initialise client: %s" % exc)
+    try:
+        ph.login()
+        return ph.managed_clients(group_name)
+    finally:
+        ph.logout()
+
+
+def load_settings(conf_path):
+    """(urls, password, group_name, cacert, conf) or PiholeError.
+
+    Zero units and duplicate unit ids are configuration errors, not
+    a healthy empty configuration. The error carries the configured
+    unit ids when they could be read, so check can name the units it
+    could not serve."""
+    conf = load_config(conf_path)
+    urls = (conf.get("PIHOLE_URLS") or "").split()
+    if not urls:
+        raise PiholeError("PIHOLE_URLS missing or empty in %s"
+                          % conf_path)
+    seen = {}
+    for url in urls:
+        seen.setdefault(url.rstrip("/"), url)
+    if len(seen) != len(urls):
+        raise PiholeError("duplicate PIHOLE_URLS entry in %s"
+                          % conf_path, urls=list(seen.values()))
+    for url in urls:
+        if not (url.startswith("http://")
+                or url.startswith("https://")):
+            raise PiholeError("bad PIHOLE_URLS entry in %s"
+                              % conf_path, urls=urls)
+    if "PIHOLE_PASSWORD" not in conf:
+        raise PiholeError("PIHOLE_PASSWORD missing in %s" % conf_path,
+                          urls=urls)
+    return (urls, conf["PIHOLE_PASSWORD"],
+            conf.get("PIHOLE_GROUP") or DEFAULT_GROUP,
+            conf.get("PIHOLE_CACERT") or None, conf)
 
 
 def emit(status, code, **fields):
@@ -63,101 +488,175 @@ def emit(status, code, **fields):
     return code
 
 
-def run_pair(args):
-    return subprocess.run(args, capture_output=True, text=True,
-                          timeout=28)
-
-
-def do_check():
-    # Either pair file implements check identically; the ban pair is
-    # the one whose path is configured here.
+def do_check(conf_path):
+    """Observe every unit independently (see header). A readable
+    unit reports its targets even when another unit is unknown."""
     try:
-        r = run_pair([BAN_CMD, "check"])
-    except Exception as e:
-        return emit("unknown", 4, targets=[], partial_targets=[],
-                    error=str(e)[:200])
-    payload = None
-    for line in reversed(r.stdout.splitlines()):
-        if line.strip():
-            try:
-                payload = json.loads(line)
-            except ValueError:
-                payload = None
-            break
-    if not isinstance(payload, dict) \
-            or payload.get("status") not in ("ok", "unknown"):
-        # Old pair without check mode, crash, garbage: the managed
-        # set is unconfirmed, which is "unknown", never empty.
-        return emit("unknown", 4, targets=[], partial_targets=[],
-                    error=(r.stderr.strip()
-                           or "pair check failed (rc=%d)"
-                           % r.returncode)[:200])
-    payload.setdefault("targets", [])
-    payload.setdefault("partial_targets", [])
-    print(json.dumps(payload))
-    return 0 if payload["status"] == "ok" and r.returncode == 0 else 4
+        urls, password, group_name, cacert, _conf = \
+            load_settings(conf_path)
+    except PiholeError as exc:
+        # Cannot even attempt the read (or zero/duplicate units):
+        # unknown, never a healthy empty set.
+        return emit("unknown", 4, op="check",
+                    units=[{"unit": u, "success": False}
+                           for u in exc.urls],
+                    error=str(exc))
+    units = []
+    all_ok = True
+    for url in urls:
+        try:
+            _gid, managed = run_check_on(url, password, cacert,
+                                         group_name)
+        except Exception as exc:
+            all_ok = False
+            err("check failed on %s: %s" % (url, exc))
+            units.append({"unit": url, "success": False,
+                          "error": str(exc)[:200]})
+            continue
+        # Duplicate entries for one key: effective only if every
+        # entry for it is exclusively in the ban group.
+        observed = {}
+        for ctype, value, exclusive in managed:
+            key = (ctype, value)
+            observed[key] = observed.get(key, True) and exclusive
+        targets, other = [], []
+        for (ctype, value) in sorted(observed):
+            rec = {"type": ctype, "value": value,
+                   "effective": observed[(ctype, value)]}
+            (targets if ctype in ("mac", "ip") else other).append(rec)
+        units.append({"unit": url, "success": True,
+                      "targets": targets, "other_targets": other})
+    if all_ok:
+        return emit("ok", 0, op="check", units=units)
+    return emit("unknown", 4, op="check", units=units,
+                error="cannot read %d of %d Pi-hole unit(s); "
+                      "their managed sets are unconfirmed"
+                      % (sum(1 for u in units if not u["success"]),
+                         len(units)))
+
+
+def parse_units(raw):
+    """The --units JSON array, or ValueError. Empty, duplicate, or
+    non-string unit ids are argument errors: nothing executes."""
+    try:
+        units = json.loads(raw)
+    except ValueError:
+        raise ValueError("--units is not valid JSON")
+    if not isinstance(units, list) or not units:
+        raise ValueError("--units must be a non-empty JSON array")
+    if any(not isinstance(u, str) or not u for u in units):
+        raise ValueError("--units entries must be non-empty strings")
+    if len(set(units)) != len(units):
+        raise ValueError("--units contains duplicates")
+    return units
 
 
 def main(argv):
+    conf_path = os.environ.get("ACTIVEBAN_TARGET_CONF",
+                               "/etc/activeban/fw-target.conf")
     if len(argv) < 2:
         return emit("failed", 64,
-                    error="usage: ban|release mac|ip <target> [ttl] "
-                          "| check")
+                    error="usage: check | ban mac|ip <target> <ttl> "
+                          "--units '[...]' | release mac|ip <target> "
+                          "--units '[...]'")
     op = argv[1]
     if op == "check":
         if len(argv) != 2:
-            return emit("failed", 64, error="check takes no arguments")
-        return do_check()
+            return emit("failed", 64, op="check",
+                        error="check takes no arguments")
+        return do_check(conf_path)
     if op not in ("ban", "release"):
-        return emit("failed", 64, error="unknown operation %r" % op)
-    if len(argv) not in (4, 5):
-        return emit("failed", 64, error="bad argument count")
+        return emit("failed", 64, op=op,
+                    error="unknown operation %r" % op)
+
+    # Argument validation first: on any error nothing executes.
+    def bad(msg):
+        fields = {"op": op, "results": [], "error": msg}
+        if len(argv) >= 4:
+            fields["target_type"] = argv[2]
+            fields["target"] = argv[3]
+        return emit("failed", 64, **fields)
+
+    want = 7 if op == "ban" else 6
+    if len(argv) != want or argv[want - 2] != "--units":
+        return bad("usage: %s mac|ip <target>%s --units '[...]'"
+                   % (op, " <ttl>" if op == "ban" else ""))
     target_type, target = argv[2], argv[3]
     if target_type == "mac":
         if not MAC_RE.match(target):
-            return emit("failed", 64, error="bad mac")
+            return bad("bad mac")
         target = target.upper()
     elif target_type == "ip":
         try:
             addr = ipaddress.ip_address(target)  # rejects CIDR/junk
         except ValueError:
-            return emit("failed", 64, error="bad ip")
+            return bad("bad ip")
         if addr.is_link_local or addr.is_multicast \
                 or addr.is_loopback or addr.is_unspecified:
-            return emit("failed", 64,
-                        error="ip target not ban-able: %s" % addr)
+            return bad("ip target not ban-able: %s" % addr)
         target = str(addr)
     else:
-        return emit("failed", 64,
-                    error="unsupported target type %r" % target_type)
-    ttl = "0"
+        return bad("unsupported target type %r" % target_type)
     if op == "ban":
-        if len(argv) != 5:
-            return emit("failed", 64, error="ban requires ttl")
-        try:
-            ttl = str(int(argv[4]))
-            if int(ttl) <= 0:
-                raise ValueError
-        except ValueError:
-            return emit("failed", 64, error="bad ttl")
-    cmd = BAN_CMD if op == "ban" else RELEASE_CMD
-    args = [cmd, target, "", ttl] if op == "ban" else [cmd, target, ""]
+        # TTL is accepted and ignored (daemon owns expiry), but it
+        # must still be a positive integer per the contract.
+        if not (argv[4].isascii() and argv[4].isdigit()
+                and int(argv[4]) > 0):
+            return bad("bad ttl")
     try:
-        r = run_pair(args)
-    except Exception as e:
-        return emit("failed", 1, error=str(e)[:200])
-    if r.returncode == 0:
-        return emit("ok", 0, op=op, target_type=target_type,
-                    target=target)
-    if r.returncode == 3:
-        # Pair says not applicable (e.g. IP targets not enabled).
-        # Surface it as-is: never dress it up as success.
+        units = parse_units(argv[want - 1])
+    except ValueError as exc:
+        return bad(str(exc))
+
+    try:
+        urls, password, group_name, cacert, conf = \
+            load_settings(conf_path)
+    except PiholeError as exc:
+        err(str(exc))
+        return emit("failed", 1, op=op, target_type=target_type,
+                    target=target,
+                    results=[{"unit": u, "success": False}
+                             for u in units],
+                    error=str(exc))
+    if op == "ban" and target_type == "ip" \
+            and not ip_targets_enabled(conf):
+        # Not a failure and never a success: IP-keyed DNS ban is
+        # opt-in only (shared-source risk, see PIHOLE_IP_TARGETS).
+        # Release is never gated: turning the flag off must not
+        # strand an existing IP ban.
+        err("ip targets not enabled (PIHOLE_IP_TARGETS); "
+            "not applicable")
         return emit("not_applicable", 3, op=op,
                     target_type=target_type, target=target,
-                    error=(r.stderr.strip()
-                           or "not applicable")[:200])
-    return emit("failed", 1,
-                error=(r.stderr.strip() or "pair command failed")[:200])
+                    error="ip targets not enabled "
+                          "(PIHOLE_IP_TARGETS)")
+
+    # Each requested unit executes independently; a failure (or an
+    # unknown unit id) never rolls back or blocks the others.
+    results = []
+    for unit in units:
+        if unit not in urls:
+            err("%s: unknown unit %s" % (op, unit))
+            results.append({"unit": unit, "success": False,
+                            "error": "unknown unit"})
+            continue
+        try:
+            run_on(unit, password, cacert, target, group_name, op)
+        except Exception as exc:
+            err("%s failed on %s: %s" % (op, unit, exc))
+            results.append({"unit": unit, "success": False,
+                            "error": str(exc)[:200]})
+        else:
+            results.append({"unit": unit, "success": True})
+    succeeded = sum(1 for r in results if r["success"])
+    if succeeded == len(results):
+        status, code = "ok", 0
+    elif succeeded:
+        status, code = "partial", 1
+    else:
+        status, code = "failed", 1
+    return emit(status, code, op=op, target_type=target_type,
+                target=target, results=results)
 
 
 if __name__ == "__main__":

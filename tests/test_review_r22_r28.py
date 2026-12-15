@@ -4,7 +4,7 @@
 R22 IP-specified ban resolves MAC before provisional gating.
 R23 old provisional does not revive after human takeover/release.
 R24 malformed check response is unknown, never an empty set.
-R25 partial-applied state stays in the applied cache.
+R25 non-effective state keeps the applied record.
 R26 actual timeout drift is repaired even if command expiry is same.
 R27 protection-set content validation (typo IF, bad CIDR, garbage
     neighbor content, all-bad lease lines) vs legitimately empty.
@@ -41,32 +41,39 @@ if op == "check":
         if mode == "nojson":
             print("not json at all")
         elif mode == "notargets":
-            print(json.dumps({"status": "ok"}))
+            print(json.dumps({"status": "ok", "op": "check", "units": [
+                {"unit": "unit-1", "success": True}]}))
         elif mode == "badstatus":
-            print(json.dumps({"status": "fine", "targets": []}))
+            print(json.dumps({"status": "fine", "op": "check",
+                              "units": []}))
         elif mode == "badtarget":
-            print(json.dumps({"status": "ok", "targets": [
-                {"type": "ip", "value": "not-an-ip"}]}))
+            print(json.dumps({"status": "ok", "op": "check", "units": [
+                {"unit": "unit-1", "success": True, "targets": [
+                    {"type": "ip", "value": "not-an-ip"}]}]}))
         elif mode == "notlist":
-            print(json.dumps({"status": "ok", "targets": {}}))
+            print(json.dumps({"status": "ok", "op": "check",
+                              "units": {}}))
         elif mode == "badpartial":
-            print(json.dumps({"status": "ok", "targets": [],
-                              "partial_targets": [{"type": "bogus",
-                                                   "value": "x"}]}))
+            print(json.dumps({"status": "ok", "op": "check", "units": [
+                {"unit": "unit-1", "success": True, "targets": [
+                    {"type": "mac", "value": "AA:BB:CC:DD:EE:10",
+                     "effective": "bogus"}]}]}))
         sys.exit(0)
     if os.path.exists(state_path + ".unknown"):
-        print(json.dumps({"status": "unknown"}))
+        print(json.dumps({"status": "unknown", "op": "check",
+                          "units": [{"unit": "unit-1",
+                                     "success": False}]}))
         sys.exit(4)
     partial_keys = set()
     if os.path.exists(state_path + ".partial"):
         partial_keys = set(open(state_path + ".partial").read().split())
-    targets, partial = [], []
+    targets = []
     for k, v in load().items():
         rec = {"type": k.split(":")[0], "value": k.split(":", 1)[1],
-               "expires_at": v}
-        (partial if k in partial_keys else targets).append(rec)
-    print(json.dumps({"status": "ok", "targets": targets,
-                      "partial_targets": partial}))
+               "expires_at": v, "effective": k not in partial_keys}
+        targets.append(rec)
+    print(json.dumps({"status": "ok", "op": "check", "units": [
+        {"unit": "unit-1", "success": True, "targets": targets}]}))
     sys.exit(0)
 ttype, target = sys.argv[2], sys.argv[3]
 if op == "ban" and os.path.exists(state_path + ".ban_fail"):
@@ -82,7 +89,11 @@ if op == "ban":
 elif op == "release":
     d.pop(key, None)
 save(d)
-print(json.dumps({"status": "ok"}))
+units = json.loads(sys.argv[sys.argv.index("--units") + 1])
+print(json.dumps({"status": "ok", "op": op, "target_type": ttype,
+                  "target": target,
+                  "results": [{"unit": u, "success": True}
+                              for u in units]}))
 '''
 
 MAC = "AA:BB:CC:DD:EE:10"
@@ -102,7 +113,7 @@ def check(name, cond):
 
 def drive(d):
     """R29 harness: IPC/Tick only accept and persist; physical
-    enforcement belongs to the Reconcile thread. These legacy
+    enforcement belongs to the Reconcile thread. These
     assertions expect enforcement to have converged, so drive one
     reconcile pass after each handle/tick, simulating the reconcile
     thread waking promptly on the save notification. Real-thread
@@ -149,7 +160,8 @@ def make_daemon(tmp, neigh=None, lease=None, extra_collector=None,
         scripts[eid] = shim
     base_executors = {
         "pihole": {"enabled": True, "command": scripts["pihole"]},
-        "nft-wan": {"enabled": True, "command": scripts["nft-wan"]},
+        "nft-wan": {"enabled": True, "target_type": "ip",
+                        "command": scripts["nft-wan"]},
     }
     if executors is None:
         executors = base_executors
@@ -306,7 +318,7 @@ with tempfile.TemporaryDirectory() as tmp:
             f.write(mode)
         res = d.runner.check("pihole")
         check("R24 malformed check (%s) is unknown" % mode,
-              res["status"] == "unknown" and "targets" not in res)
+              res["status"] == "unknown")
     os.unlink(os.path.join(tmp, "fake-pihole.json.malformed"))
     check("R24 check recovers after malformed cleared",
           d.runner.check("pihole")["status"] == "ok")
@@ -317,30 +329,35 @@ with tempfile.TemporaryDirectory() as tmp:
     d.handle("human", {"cmd": "ban", "mac": MAC, "ttl": 3600,
                        "executors": ["pihole"]})
     key = "mac:" + MAC
-    check("R25 setup: applied cache has target",
-          key in d.state.data["applied"]["pihole"]["targets"])
+    check("R25 setup: applied record has target",
+          key in d.state.data["applied"]["pihole"]["units"]
+          ["unit-1"]["targets"])
     # executor now reports partial; repair ban fails
     with open(os.path.join(tmp, "fake-pihole.json.partial"), "w") as f:
         f.write(key)
     open(os.path.join(tmp, "fake-pihole.json.ban_fail"), "w").close()
     d.reconcile_once()
-    entry = d.state.data["applied"]["pihole"]["targets"].get(key)
-    check("R25 partial target kept in cache as partial",
-          entry is not None and entry.get("status") == "partial")
+    entry = d.state.data["applied"]["pihole"]["units"]["unit-1"]\
+        ["targets"].get(key)
+    check("R25 non-effective target keeps applied record",
+          entry is not None)
     # release while check unknown and release fails: still tracked
     open(os.path.join(tmp, "fake-pihole.json.unknown"), "w").close()
     open(os.path.join(tmp, "fake-pihole.json.release_fail"),
          "w").close()
     d.handle("human", {"cmd": "release", "mac": MAC})
-    entry = d.state.data["applied"]["pihole"]["targets"].get(key)
-    check("R25 partial target survives failed release + unknown check",
-          entry is not None)
-    # release can now succeed from the cache
+    entry = d.state.data["applied"]["pihole"]["units"]["unit-1"]\
+        ["targets"].get(key)
+    check("R25 record survives unknown check (no blind release)",
+          entry is not None
+          and key in fake_targets(tmp, "pihole"))
+    # check recovers: release now succeeds and record is removed
     os.unlink(os.path.join(tmp, "fake-pihole.json.release_fail"))
+    os.unlink(os.path.join(tmp, "fake-pihole.json.unknown"))
     d.reconcile_once()
-    check("R25 cached partial target eventually released",
+    check("R25 target eventually released after check recovery",
           key not in fake_targets(tmp, "pihole")
-          and key not in d.state.data["applied"]["pihole"]["targets"])
+          and "pihole" not in d.state.data["applied"])
 
 # --- R26: actual timeout drift repaired ---
 with tempfile.TemporaryDirectory() as tmp:

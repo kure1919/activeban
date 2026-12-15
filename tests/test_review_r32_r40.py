@@ -35,7 +35,8 @@ op = sys.argv[1]
 if op == "check":
     targets = [{"type": k.split(":")[0], "value": k.split(":", 1)[1],
                 "expires_at": v} for k, v in load().items()]
-    print(json.dumps({"status": "ok", "targets": targets}))
+    print(json.dumps({"status": "ok", "op": "check", "units": [
+        {"unit": "unit-1", "success": True, "targets": targets}]}))
     sys.exit(0)
 ttype, target = sys.argv[2], sys.argv[3]
 d = load()
@@ -45,7 +46,11 @@ if op == "ban":
 elif op == "release":
     d.pop(key, None)
 save(d)
-print(json.dumps({"status": "ok"}))
+units = json.loads(sys.argv[sys.argv.index("--units") + 1])
+print(json.dumps({"status": "ok", "op": op, "target_type": ttype,
+                  "target": target,
+                  "results": [{"unit": u, "success": True}
+                              for u in units]}))
 '''
 
 MAC = "AA:BB:CC:DD:EE:10"
@@ -105,7 +110,8 @@ def make_daemon(tmp, neigh=None, lease=None, extra_policy=None,
         "ident_interval_seconds": 1,
         "executors": {
             "pihole": {"enabled": True, "command": scripts["pihole"]},
-            "nft-wan": {"enabled": True, "command": scripts["nft-wan"]},
+            "nft-wan": {"enabled": True, "target_type": "ip",
+                        "command": scripts["nft-wan"]},
         },
         "collector": collector,
     }
@@ -429,9 +435,12 @@ with tempfile.TemporaryDirectory() as tmp:
                     evidence={"kind": "b"}, reason="suspicious-b"),
              detector_id="det-a")
     cmds = d.state.data["bans"][MAC]
+    # R48: each per-executor report is a MAC-shared observation,
+    # so both gens advance together (1 -> 2 -> 3) while the
+    # per-executor reports still differ.
     check("R32 setup: same mac/req/gen, different reports",
           cmds["pihole"]["req"] == cmds["nft-wan"]["req"]
-          and cmds["pihole"]["gen"] == cmds["nft-wan"]["gen"] == 2
+          and cmds["pihole"]["gen"] == cmds["nft-wan"]["gen"] == 3
           and cmds["pihole"]["reports"]
           != cmds["nft-wan"]["reports"])
     setup_verify(tmp, {"det-a": "Rules."})
@@ -536,11 +545,11 @@ def hook_once(d, action):
     orig = d.runner.operate
     fired = []
 
-    def operate(eid, op, ttype, target, **kw):
+    def operate(eid, op, ttype, target, units, **kw):
         if not fired and op == "ban":
             fired.append(True)
             action()
-        return orig(eid, op, ttype, target, **kw)
+        return orig(eid, op, ttype, target, units, **kw)
 
     d.runner.operate = operate
     return orig
@@ -608,11 +617,11 @@ with tempfile.TemporaryDirectory() as tmp:
     unblock = threading.Event()
     outcome = {}
 
-    def blocking_operate(eid, op, ttype, target, **kw):
+    def blocking_operate(eid, op, ttype, target, units, **kw):
         if op == "ban":
             started.set()
             unblock.wait(10)
-        return orig_operate(eid, op, ttype, target, **kw)
+        return orig_operate(eid, op, ttype, target, units, **kw)
 
     d.runner.operate = blocking_operate
     thread = threading.Thread(
@@ -705,7 +714,7 @@ with tempfile.TemporaryDirectory() as tmp:
     # applied cache must merge onto the confirmed (released) state.
     json.dump(activeban._empty_state(), open(activeban.STATE_PATH, "w"))
     d._halted = True
-    ok = d._persist_applied("pihole", {"command": "x", "targets": {}})
+    ok = d._persist_applied("pihole", {"command": "x", "units": {}})
     disk = json.load(open(activeban.STATE_PATH))
     check("R33 applied merge onto reloaded state, no resurrection",
           ok and MAC not in d.state.data["bans"]

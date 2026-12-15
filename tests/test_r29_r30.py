@@ -48,7 +48,8 @@ if op in ("ban", "release") and delay_path and os.path.exists(delay_path):
 if op == "check":
     targets = [{"type": k.split(":")[0], "value": k.split(":", 1)[1],
                 "expires_at": v} for k, v in load().items()]
-    print(json.dumps({"status": "ok", "targets": targets}))
+    print(json.dumps({"status": "ok", "op": "check", "units": [
+        {"unit": "unit-1", "success": True, "targets": targets}]}))
     sys.exit(0)
 ttype, target = sys.argv[2], sys.argv[3]
 d = load()
@@ -58,7 +59,11 @@ if op == "ban":
 elif op == "release":
     d.pop(key, None)
 save(d)
-print(json.dumps({"status": "ok"}))
+units = json.loads(sys.argv[sys.argv.index("--units") + 1])
+print(json.dumps({"status": "ok", "op": op, "target_type": ttype,
+                  "target": target,
+                  "results": [{"unit": u, "success": True}
+                              for u in units]}))
 '''
 
 MAC = "AA:BB:CC:DD:EE:10"
@@ -123,7 +128,8 @@ def make_daemon(tmp, neigh=None, extra_policy=None):
         "ident_interval_seconds": 1,
         "executors": {
             "pihole": {"enabled": True, "command": scripts["pihole"]},
-            "nft-wan": {"enabled": True, "command": scripts["nft-wan"]},
+            "nft-wan": {"enabled": True, "target_type": "ip",
+                        "command": scripts["nft-wan"]},
         },
         "collector": {
             "neigh_path": os.path.join(tmp, "router_neigh.txt"),
@@ -357,10 +363,9 @@ with tempfile.TemporaryDirectory() as tmp:
         cand = d._candidate()
         cand["applied"]["retired"] = {
             "command": retired_cmd,
-            "targets": {"mac:" + MAC: {
-                "expires_at": int(time.time()) + 3600,
+            "units": {"unit-1": {"targets": {"mac:" + MAC: {
                 "command_expires_at": int(time.time()) + 3600,
-                "status": "ok"}}}
+                "applied_at": int(time.time())}}}}}
         d._commit(cand, wake=False)
     d.start_workers()
     try:
@@ -376,7 +381,7 @@ with tempfile.TemporaryDirectory() as tmp:
     d.handle("machine", report(evidence={"x": 1}), detector_id="det-a")
     status = d.handle("human", {"cmd": "status"})
     status["bans"][0]["reason"] = "mutated"
-    status["applied"]["pihole"] = {"targets": {"mac:evil": {}}}
+    status["applied"]["pihole"] = {"units": {}}
     pend = d.handle("llm", {"cmd": "pending"})
     pend["pending"][0]["reports"][0]["reason"] = "mutated"
     rec = d.state.data["bans"][MAC]["pihole"]
@@ -385,7 +390,7 @@ with tempfile.TemporaryDirectory() as tmp:
           and rec["reports"][0]["reason"] == "test"
           and "pihole" not in d.state.data["applied"]
           or d.state.data["applied"].get("pihole", {})
-          .get("targets", {}).get("mac:evil") is None)
+          .get("units") != {})
 
 # --- R29: save failure / commit-unknown shared contract ---
 with tempfile.TemporaryDirectory() as tmp:
@@ -597,32 +602,37 @@ with tempfile.TemporaryDirectory() as tmp:
     check("R30 truncated: human release still works",
           d.handle("human", {"cmd": "release", "mac": MAC})["ok"])
 
-# --- R30: legacy record without detector_id ---
+# --- R30: record with unknown detector ---
 with tempfile.TemporaryDirectory() as tmp:
     activeban.STATE_PATH = os.path.join(tmp, "state.json")
     expires = int(time.time()) + 3600
-    legacy = activeban._empty_state()
-    legacy["bans"][MAC] = {"pihole": {
+    seeded = activeban._empty_state()
+    seeded["bans"][MAC] = {"pihole": {
+        "reports": [{"ts": int(time.time()), "detector_id": None,
+                     "trigger": "behavior",
+                     "trigger_class": "normal",
+                     "reason": "old", "evidence": {"n": 1}}],
+        "reports_truncated": False,
         "mac": MAC, "executor": "pihole", "ip": "192.168.20.50",
         "origin": "machine", "reason": "old", "trigger": "behavior",
         "trigger_class": "normal", "banned_at": int(time.time()),
         "expires_at": expires, "verified": None,
         "evidence": {"n": 1}, "req": "abc123", "gen": 1,
         "targets": [{"type": "mac", "value": MAC}]}}
-    json.dump(legacy, open(activeban.STATE_PATH, "w"))
+    json.dump(seeded, open(activeban.STATE_PATH, "w"))
     d, _ = make_daemon(tmp, neigh=NEIGH)
     rec = d.state.data["bans"][MAC]["pihole"]
-    check("R30 legacy: expiry preserved, detector not guessed",
+    check("R30 unknown-detector: expiry preserved, detector not guessed",
           rec["expires_at"] == expires
           and "detector_id" not in rec)
     pend = d.handle("llm", {"cmd": "pending"})["pending"]
-    check("R30 legacy: pending held as unknown detector",
+    check("R30 unknown-detector: pending held as unknown detector",
           pend and pend[0]["verification_hold"] == "unknown_detector")
     res = d.handle("llm", {"cmd": "verdict", "mac": MAC,
                            "req": "abc123", "gen": 1,
                            "executors": ["pihole"],
                            "verdict": "release", "reason": "x"})
-    check("R30 legacy: LLM release refused, human release works",
+    check("R30 unknown-detector: LLM release refused, human release works",
           not res["ok"]
           and d.handle("human",
                        {"cmd": "release", "mac": MAC})["ok"])

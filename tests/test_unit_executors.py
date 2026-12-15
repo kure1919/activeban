@@ -1,0 +1,278 @@
+#!/usr/bin/env python3
+"""Unit executor contract tests: multi-unit partial success, external
+ban non-interference, 0-unit, response validation, parallelism."""
+import json
+import os
+import sys
+import tempfile
+import threading
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import activeban
+
+MAC = "AA:BB:CC:DD:EE:10"
+passed = failed = 0
+
+
+def check(name, cond):
+    global passed, failed
+    if cond:
+        passed += 1
+    else:
+        failed += 1
+        print("FAIL:", name)
+
+
+FAKE = r'''#!/usr/bin/env python3
+import json, os, sys, time
+state_path = os.environ["FAKE_STATE"]
+def load():
+    try: return json.load(open(state_path))
+    except Exception: return {}
+def save(d): json.dump(d, open(state_path, "w"))
+op = sys.argv[1]
+units_all = ["u1", "u2"]
+if os.path.exists(state_path + ".zero"):
+    units_all = []
+if op == "check":
+    d = load()
+    units = []
+    for u in units_all:
+        if os.path.exists(state_path + ".unknown-" + u):
+            units.append({"unit": u, "success": False})
+        else:
+            units.append({"unit": u, "success": True, "targets": [
+                {"type": k.split(":")[0], "value": k.split(":", 1)[1],
+                 "expires_at": v}
+                for k, v in d.get(u, {}).items()]})
+    ok = units and all(u["success"] for u in units)
+    print(json.dumps({"status": "ok" if ok else "unknown",
+                      "op": "check", "units": units}))
+    sys.exit(0 if ok else 4)
+ttype, target = sys.argv[2], sys.argv[3]
+units = json.loads(sys.argv[sys.argv.index("--units") + 1])
+if os.path.exists(state_path + ".na"):
+    print(json.dumps({"status": "not_applicable", "op": op,
+                      "target_type": ttype, "target": target}))
+    sys.exit(3)
+d = load(); results = []
+for u in units:
+    if u not in units_all or os.path.exists(
+            state_path + ".fail-" + u):
+        results.append({"unit": u, "success": False}); continue
+    key = ttype + ":" + target
+    if op == "ban":
+        d.setdefault(u, {})[key] = int(time.time()) + int(sys.argv[4])
+    else:
+        d.setdefault(u, {}).pop(key, None)
+    results.append({"unit": u, "success": True})
+save(d)
+derived = "ok" if all(r["success"] for r in results) else \
+    "partial" if any(r["success"] for r in results) else "failed"
+print(json.dumps({"status": derived, "op": op,
+                  "target_type": ttype, "target": target,
+                  "results": results}))
+sys.exit(0 if derived == "ok" else 1)
+'''
+
+
+def make_daemon(tmp, executors=None):
+    activeban.STATE_PATH = os.path.join(tmp, "state.json")
+    activeban.LOG_PATH = os.path.join(tmp, "activeban.log")
+    activeban.SPOOL_PATH = os.path.join(tmp, "spool.jsonl")
+    activeban.NC_CONF = os.path.join(tmp, "no-nc.json")
+    activeban.NOTE_PATH = os.path.join(tmp, "no-note.txt")
+    path = os.path.join(tmp, "exec-multi")
+    with open(path, "w") as f:
+        f.write(FAKE)
+    os.chmod(path, 0o755)
+    shim = path + ".sh"
+    with open(shim, "w") as f:
+        f.write('#!/bin/sh\nFAKE_STATE="%s" exec python3 "%s" "$@"\n'
+                % (os.path.join(tmp, "fake.json"), path))
+    os.chmod(shim, 0o755)
+    policy = {
+        "lang": "en", "cooldown_hours": 24, "flap_threshold": 99,
+        "default_ttl_seconds": 21600, "min_ttl_seconds": 60,
+        "max_ttl_seconds": 604800, "do_not_block": [],
+        "detectors": {"qdetect": "test-detector"},
+        "trigger_classes": {"behavior": "normal", "manual": "manual"},
+        "executors": executors or {
+            "multi": {"enabled": True, "command": shim}},
+    }
+    return activeban.Daemon(policy), os.path.join(tmp, "fake.json")
+
+
+def ban(d):
+    res = d.handle("human", {"cmd": "ban", "mac": MAC, "ttl": 3600,
+                             "executors": ["multi"]})
+    d.reconcile_once()
+    return res
+
+
+# partial success: u2 fails, u1 record kept, retry only repairs u2
+with tempfile.TemporaryDirectory() as tmp:
+    d, state = make_daemon(tmp)
+    open(state + ".fail-u2", "w").close()
+    ban(d)
+    res = d.reconcile_once()["multi"]
+    applied = d.state.data["applied"]["multi"]["units"]
+    check("partial: status partial, not confirmed",
+          res["status"] == "partial" and not res["confirmed"])
+    check("partial: successful unit recorded, failed not",
+          "mac:" + MAC in applied["u1"]["targets"]
+          and "u2" not in applied)
+    os.unlink(state + ".fail-u2")
+    res = d.reconcile_once()["multi"]
+    check("partial: retry converges confirmed",
+          res["confirmed"] and res["status"] == "applied")
+    # release: both units released, entry removed
+    d.handle("human", {"cmd": "release", "mac": MAC})
+    res = d.reconcile_once()["multi"]
+    check("release: confirmed, applied entry removed",
+          res["confirmed"] and "multi" not in d.state.data["applied"]
+          and json.load(open(state)) == {"u1": {}, "u2": {}})
+
+# external ban: present without applied record is left alone
+with tempfile.TemporaryDirectory() as tmp:
+    d, state = make_daemon(tmp)
+    json.dump({"u1": {"mac:" + MAC: int(time.time()) + 3600},
+               "u2": {"mac:" + MAC: int(time.time()) + 3600}},
+              open(state, "w"))
+    res = d.reconcile_once()["multi"]
+    check("external: no desired, untouched, no record",
+          json.load(open(state))["u1"] != {}
+          and "multi" not in d.state.data["applied"])
+    ban(d)
+    res = d.reconcile_once()["multi"]
+    check("external: desired satisfied statically, still no record",
+          res["confirmed"]
+          and "multi" not in d.state.data["applied"])
+    d.handle("human", {"cmd": "release", "mac": MAC})
+    d.reconcile_once()
+    check("external: release does not remove external ban",
+          json.load(open(state))["u1"] != {})
+
+# 0 units: never confirmed with desired
+with tempfile.TemporaryDirectory() as tmp:
+    d, state = make_daemon(tmp)
+    open(state + ".zero", "w").close()
+    ban(d)
+    res = d.reconcile_once()["multi"]
+    check("zero units: unknown, not confirmed",
+          res["check"] == "unknown" and not res["confirmed"]
+          and res["units_observed"] == 0)
+
+# unknown unit: other unit still operates, record retained
+with tempfile.TemporaryDirectory() as tmp:
+    d, state = make_daemon(tmp)
+    ban(d)
+    d.reconcile_once()
+    open(state + ".unknown-u2", "w").close()
+    d.handle("human", {"cmd": "release", "mac": MAC})
+    res = d.reconcile_once()["multi"]
+    applied = d.state.data["applied"]["multi"]["units"]
+    check("unknown unit: healthy unit released, record kept",
+          "u1" not in applied and "u2" in applied
+          and not res["confirmed"]
+          and res["unknown_units"] == ["u2"])
+    os.unlink(state + ".unknown-u2")
+    res = d.reconcile_once()["multi"]
+    check("unknown unit: recovery releases and confirms",
+          res["confirmed"]
+          and "multi" not in d.state.data["applied"])
+
+# not_applicable: no persistent record
+with tempfile.TemporaryDirectory() as tmp:
+    d, state = make_daemon(tmp)
+    open(state + ".na", "w").close()
+    ban(d)
+    res = d.reconcile_once()["multi"]
+    check("not_applicable: failed, no applied record",
+          not res["confirmed"]
+          and "multi" not in d.state.data["applied"])
+
+# policy validation: interface/units/legacy keys and bad timeout
+for bad in ({"interface": "unit"}, {"units": ["u1"]},
+            {"timeout_seconds": "60"}, {"timeout_seconds": True},
+            {"timeout_seconds": float("nan")}):
+    try:
+        activeban.validate_executors({"executors": {
+            "x": dict({"enabled": True, "command": "/bin/true"},
+                      **bad)}})
+        rejected = False
+    except ValueError:
+        rejected = True
+    check("policy rejects %s" % list(bad), rejected)
+try:
+    activeban.validate_executors(
+        {"ban_cmd": "/bin/true", "release_cmd": "/bin/true"})
+    rejected = False
+except ValueError:
+    rejected = True
+check("policy without executors rejected", rejected)
+reg = activeban.validate_executors({
+    "executor_timeout_seconds": 30,
+    "executors": {"x": {"command": "/bin/true"},
+                  "y": {"command": "/bin/true",
+                        "timeout_seconds": 60}}})
+check("timeout precedence individual > common",
+      reg["x"]["timeout_seconds"] == 30
+      and reg["y"]["timeout_seconds"] == 60)
+
+# response validation: malformed operate response is all-false
+with tempfile.TemporaryDirectory() as tmp:
+    d, state = make_daemon(tmp)
+    orig = d.runner._run_raw
+    d.runner._run_raw = lambda argv, timeout: {
+        "rc": 0, "error": "",
+        "payload": {"status": "ok", "op": "ban",
+                    "target_type": "mac", "target": MAC,
+                    "results": [{"unit": "u1", "success": True},
+                                {"unit": "evil", "success": True}]}}
+    res = d.runner.operate("multi", "ban", "mac", MAC, ["u1"], ttl=60)
+    check("operate: unknown unit in results distrusts all",
+          res["status"] == "failed"
+          and res["results"] == {"u1": False})
+    d.runner._run_raw = orig
+
+# parallelism: slow executor does not block another
+with tempfile.TemporaryDirectory() as tmp:
+    d, state = make_daemon(tmp, executors={
+        "multi": {"enabled": True,
+                  "command": os.path.join(tmp, "exec-multi.sh")},
+        "slow": {"enabled": True,
+                 "command": os.path.join(tmp, "exec-multi.sh")}})
+    orig_check = d.runner.check
+    started = threading.Event()
+    release_slow = threading.Event()
+
+    def check_hook(eid, **kw):
+        if eid == "slow":
+            started.set()
+            release_slow.wait(10)
+        return orig_check(eid, **kw)
+
+    d.runner.check = check_hook
+    outcome = {}
+    t = threading.Thread(
+        target=lambda: outcome.setdefault("res", d.reconcile_once()))
+    t.start()
+    check("parallel: slow executor started", started.wait(5))
+    # multi result must be computable while slow is blocked: run its
+    # reconcile directly (same-executor lock is free for multi).
+    snap = d._ident()
+    with d.state.lock:
+        import copy
+        data = copy.deepcopy(d.state.data)
+    res = d._reconcile_executor("multi", data, snap)
+    check("parallel: other executor not blocked",
+          res["status"] == "applied")
+    release_slow.set()
+    t.join(10)
+    check("parallel: cycle completes", not t.is_alive())
+
+print("%d/%d passed" % (passed, passed + failed))
+sys.exit(1 if failed else 0)

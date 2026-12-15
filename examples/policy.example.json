@@ -7,8 +7,6 @@
   "00:11:22:33:44:02"
  ],
  "flap_threshold": 2,
- "ban_cmd": "/usr/local/sbin/activeban-ban",
- "release_cmd": "/usr/local/sbin/activeban-release",
  "role_users": {
   "qdetect": "machine",
   "qllm": "llm"
@@ -29,7 +27,8 @@
   },
   "nft-wan": {
    "enabled": false,
-   "command": "/usr/local/sbin/activeban-ip"
+   "command": "/usr/local/sbin/activeban-ip",
+   "target_type": "ip"
   },
   "flint-kick": {
    "enabled": false,

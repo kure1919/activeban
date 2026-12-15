@@ -35,7 +35,8 @@ op = sys.argv[1]
 if op == "check":
     targets = [{"type": k.split(":")[0], "value": k.split(":", 1)[1],
                 "expires_at": v} for k, v in load().items()]
-    print(json.dumps({"status": "ok", "targets": targets}))
+    print(json.dumps({"status": "ok", "op": "check", "units": [
+        {"unit": "unit-1", "success": True, "targets": targets}]}))
     sys.exit(0)
 ttype, target = sys.argv[2], sys.argv[3]
 d = load()
@@ -45,7 +46,11 @@ if op == "ban":
 elif op == "release":
     d.pop(key, None)
 save(d)
-print(json.dumps({"status": "ok"}))
+units = json.loads(sys.argv[sys.argv.index("--units") + 1])
+print(json.dumps({"status": "ok", "op": op, "target_type": ttype,
+                  "target": target,
+                  "results": [{"unit": u, "success": True}
+                              for u in units]}))
 '''
 
 MAC = "AA:BB:CC:DD:EE:10"
@@ -103,7 +108,8 @@ def make_daemon(tmp, neigh=None, extra_policy=None):
         "ident_interval_seconds": 1,
         "executors": {
             "pihole": {"enabled": True, "command": scripts["pihole"]},
-            "nft-wan": {"enabled": True, "command": scripts["nft-wan"]},
+            "nft-wan": {"enabled": True, "target_type": "ip",
+                        "command": scripts["nft-wan"]},
         },
         "collector": collector,
     }
@@ -153,6 +159,8 @@ def expire_cooldown(d, mac=MAC):
         cand = d._candidate()
         for rec in cand["cooldowns"].get(mac, {}).values():
             rec["until"] = int(time.time()) - 1
+            if "human_until" in rec:
+                rec["human_until"] = int(time.time()) - 1
         d._commit(cand)
     d.tick()
 
@@ -280,38 +288,6 @@ with tempfile.TemporaryDirectory() as tmp:
     check("3 after restart, second executor does not recount",
           release(d, ["nft-wan"])["ok"] and count(d) == 1
           and MAC not in d.state.data["holds"])
-
-# --- 3b: R41 legacy records without req ---
-def inject_legacy(d, banned_ats):
-    with d.state.lock:
-        cand = d._candidate()
-        cand["bans"][MAC] = {}
-        for eid, banned_at in banned_ats.items():
-            cand["bans"][MAC][eid] = {
-                "mac": MAC, "executor": eid, "origin": "machine",
-                "trigger": "behavior", "trigger_class": "normal",
-                "reason": "old", "evidence": {"n": 1},
-                "banned_at": banned_at,
-                "expires_at": int(time.time()) + 3600,
-                "device": {}, "targets": []}
-        d._commit(cand)
-
-
-with tempfile.TemporaryDirectory() as tmp:
-    d = make_daemon(tmp, neigh=NEIGH)
-    now_s = int(time.time())
-    inject_legacy(d, {"pihole": now_s, "nft-wan": now_s})
-    check("3b same legacy episode individual releases count once",
-          release(d, ["pihole"])["ok"] and count(d) == 1
-          and release(d, ["nft-wan"])["ok"] and count(d) == 1
-          and MAC not in d.state.data["holds"])
-with tempfile.TemporaryDirectory() as tmp:
-    d = make_daemon(tmp, neigh=NEIGH)
-    now_s = int(time.time())
-    inject_legacy(d, {"pihole": now_s - 1000, "nft-wan": now_s})
-    check("3b unrelated legacy commands are not lumped together",
-          release(d)["ok"] and count(d) == 2
-          and MAC in d.state.data["holds"])
 
 # --- 4: R41 cooldown expiry keeps accumulation; unhold resets ---
 with tempfile.TemporaryDirectory() as tmp:
@@ -575,11 +551,14 @@ with tempfile.TemporaryDirectory() as tmp:
     d.handle("machine", report(reason="A", evidence={"n": 1}),
              detector_id="det-a")  # duplicate for pihole
     cmds = d.state.data["bans"][MAC]
-    check("9 per-executor: pihole gen=2/B, nft-wan gen=1/A",
+    # R48: observations are MAC-shared verification material, so
+    # the pihole-only report also advances nft-wan's gen (its
+    # reports/reason/evidence stay per-executor).
+    check("9 per-executor: pihole gen=2/B, nft-wan gen=2/A (R48)",
           cmds["pihole"]["gen"] == 2
           and cmds["pihole"]["reason"] == "B"
           and cmds["pihole"]["evidence"] == {"n": 2}
-          and cmds["nft-wan"]["gen"] == 1
+          and cmds["nft-wan"]["gen"] == 2
           and cmds["nft-wan"]["reason"] == "A"
           and cmds["nft-wan"]["evidence"] == {"n": 1})
 
@@ -664,11 +643,11 @@ with tempfile.TemporaryDirectory() as tmp:
     unblock = threading.Event()
     outcome = {}
 
-    def blocking_operate(eid, op, ttype, target, **kw):
+    def blocking_operate(eid, op, ttype, target, units, **kw):
         if op == "ban":
             started.set()
             unblock.wait(10)
-        return orig_operate(eid, op, ttype, target, **kw)
+        return orig_operate(eid, op, ttype, target, units, **kw)
 
     d.runner.operate = blocking_operate
     thread = threading.Thread(
@@ -696,8 +675,8 @@ with tempfile.TemporaryDirectory() as tmp:
           and outcome["res"]["pihole"]["confirmed"] is False
           and MAC not in d.state.data["bans"]
           and MAC not in disk["bans"]
-          and ("mac:" + MAC)
-          in disk["applied"]["pihole"]["targets"]
+          and ("mac:" + MAC) in disk["applied"]["pihole"]["units"]
+          ["unit-1"]["targets"]
           and ("mac:" + MAC) in fake_targets(tmp, "pihole"))
     d.runner.operate = orig_operate
     res = d.reconcile_once()
