@@ -1115,7 +1115,7 @@ class Daemon:
                                trigger=repr(trigger),
                                applied="normal")
                 continue
-            if tclass not in SEVERITY:
+            if not isinstance(tclass, str) or tclass not in SEVERITY:
                 self.log.write("trigger_classes_config_warning",
                                setting="trigger_classes.%s" % trigger,
                                trigger=trigger, value=repr(tclass),
@@ -4213,9 +4213,7 @@ class Daemon:
                 or gen is None or requested is None:
             return {"ok": False, "error": "provisional verdict "
                     "requires provisional_id, executors, req and gen"}
-        try:
-            gen = int(gen)
-        except (TypeError, ValueError):
+        if type(gen) is not int or gen <= 0:
             return {"ok": False, "error": "bad gen"}
         if msg.get("mac"):
             return {"ok": False, "error": "ambiguous verdict: "
@@ -4301,6 +4299,8 @@ class Daemon:
             # 変わるため、gen 無し verdict は古い判定の可能性がある。
             return {"ok": False,
                     "error": "verdict requires executors, req and gen"}
+        if type(gen) is not int or gen <= 0:
+            return {"ok": False, "error": "bad gen"}
         targets = []
         for eid, rec in cmds.items():
             if requested is not None and eid not in requested:
@@ -4309,11 +4309,8 @@ class Daemon:
                 continue
             if rec.get("req") != req:
                 continue
-            try:
-                if int(rec.get("gen", 1)) != int(gen):
-                    continue
-            except (TypeError, ValueError):
-                return {"ok": False, "error": "bad gen"}
+            if int(rec.get("gen", 1)) != gen:
+                continue
             targets.append(eid)
         if not targets:
             self.log.write("refuse_stale_verdict", mac=mac, req=req)

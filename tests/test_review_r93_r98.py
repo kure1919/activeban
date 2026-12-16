@@ -313,5 +313,48 @@ with tempfile.TemporaryDirectory() as tmp:
                            "verdict": "keep", "reason": "ok"})
     check("R98 merged ban verifiable as normal", res["ok"])
 
+# --- R97 followup: non-string class values must not stop startup ---
+for bad in ([], {}, None, 42, True, "hihg"):
+    with tempfile.TemporaryDirectory() as tmp:
+        d = make_daemon(tmp, {"trigger_classes": {
+            "intel": bad, "canary": "test"}})
+        check("R97 bad class type %r -> warning + normal" % (bad,),
+              d.trigger_classes["intel"] == "normal"
+              and d.trigger_classes["canary"] == "test"
+              and "trigger_classes_config_warning" in log_text(tmp))
+
+# --- R98 followup: gen must be a strict positive int (both paths) ---
+with tempfile.TemporaryDirectory() as tmp:
+    d = make_daemon(tmp)
+    report_ip(d)
+    rec = prov_rec(d)
+    for bad in (True, 1.9, float(rec["gen"]), str(rec["gen"]), None,
+                [rec["gen"]], {"gen": rec["gen"]}, 0, -1,
+                rec["gen"] + 1):
+        check("R98 provisional bad gen %r rejected" % (bad,),
+              not d.handle("llm", verdict_msg(rec, gen=bad))["ok"]
+              and d.state.data["provisional"]
+              and prov_rec(d)["verified"] is None)
+    check("R98 provisional exact int gen accepted",
+          d.handle("llm", verdict_msg(rec, "keep"))["ok"])
+with tempfile.TemporaryDirectory() as tmp:
+    d = make_daemon(tmp)
+    d.handle("machine", {"cmd": "report", "mac": MAC,
+                         "trigger": "behavior", "ttl": 3600},
+             detector_id="test-detector")
+    rec = d.state.data["bans"][MAC]["pihole"]
+    base = {"cmd": "verdict", "mac": MAC, "req": rec["req"],
+            "executors": ["pihole"], "verdict": "release",
+            "reason": "llm"}
+    for bad in (True, 1.9, float(rec["gen"]), str(rec["gen"]), None,
+                [rec["gen"]], {"gen": rec["gen"]}, 0, -1,
+                rec["gen"] + 1):
+        check("R98 normal bad gen %r rejected" % (bad,),
+              not d.handle("llm", dict(base, gen=bad))["ok"]
+              and MAC in d.state.data["bans"])
+    check("R98 normal exact int gen accepted",
+          d.handle("llm", dict(base, gen=rec["gen"],
+                                verdict="keep"))["ok"])
+
 print("passed %d failed %d" % (passed, failed))
 sys.exit(1 if failed else 0)
