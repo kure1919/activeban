@@ -14,8 +14,11 @@ Covered Unit-interface behaviour: per-unit ban/release/check,
 partial success reported as-is (no cross-instance rollback),
 unknown unit ids failing only themselves, zero/duplicate units as
 configuration errors, effective:false for non-exclusive ban-group
-membership, other-type clients kept out of targets, and opt-in IP
-targets (not_applicable when disabled, release never gated).
+membership, other-type clients kept out of targets, opt-in IP
+targets (not_applicable when disabled, release never gated), and
+R94 strict list-response validation (malformed groups/domains/
+clients replies make only that unit unobservable, never a
+successful empty set or a mistaken create/release success).
 
 Run: python3 test_pihole_executor.py   (exit 0 = all passed)
 """
@@ -49,6 +52,9 @@ class FakePihole:
         self.domains = []          # deny/regex entries
         self.clients = []          # {"client","comment","groups"}
         self.fail = set()          # {(method, path_prefix)} -> HTTP 500
+        self.override = {}         # GET path -> raw JSON-able reply
+                                   # (R94 malformed-response tests);
+                                   # bytes are sent as the raw body
         self.httpd = None
         self.port = None
 
@@ -121,6 +127,18 @@ class FakePihole:
                         "valid": True, "totp": False, "sid": None}})
                 if not self._authed():
                     return self._error(401, "Unauthorized")
+                if method == "GET" and path in fake.override:
+                    reply = fake.override[path]
+                    if isinstance(reply, bytes):
+                        self.send_response(200)
+                        self.send_header("Content-Type",
+                                         "application/json")
+                        self.send_header("Content-Length",
+                                         str(len(reply)))
+                        self.end_headers()
+                        self.wfile.write(reply)
+                        return
+                    return self._send(200, reply)
                 if path == "/api/auth" and method == "DELETE":
                     fake.sids.discard(self.headers.get("X-FTL-SID"))
                     return self._send(200, {})
@@ -988,6 +1006,276 @@ def test_check_mechanism_broken_is_effective_false():
                   == {("mac", MAC, True)}, err)
         finally:
             ctx.close()
+
+
+# ------------------------------------------------- R94 malformed replies
+def _r94_valid(gid):
+    return {
+        "/api/groups": ("groups", [
+            {"id": 0, "name": "Default", "comment": None,
+             "enabled": True},
+            {"id": gid, "name": GROUP, "comment": "",
+             "enabled": True}]),
+        "/api/domains/deny/regex": ("domains", [
+            {"domain": ".*", "comment": "activeban",
+             "groups": [gid], "enabled": True}]),
+        "/api/clients": ("clients", [
+            {"client": MAC, "comment": "", "groups": [gid]}]),
+    }
+
+
+def _r94_broken_elements(gid):
+    """One broken element per required field/type, per endpoint.
+    Each is appended after the valid elements: silently dropping
+    it and reporting the rest as a complete observation is the
+    R94 failure mode."""
+    return {
+        "/api/groups": [
+            {"name": "x", "enabled": True},               # no id
+            {"id": "9", "name": "x", "enabled": True},
+            {"id": True, "name": "x", "enabled": True},
+            {"id": -1, "name": "x", "enabled": True},
+            {"id": 9.5, "name": "x", "enabled": True},
+            {"id": 9, "enabled": True},                   # no name
+            {"id": 9, "name": "", "enabled": True},
+            {"id": 9, "name": 42, "enabled": True},
+            {"id": 9, "name": "x"},                       # no enabled
+            {"id": 9, "name": "x", "enabled": 1},
+            {"id": 9, "name": "x", "enabled": "true"},
+            {"id": 9, "name": "x", "enabled": True, "comment": 42},
+            {"id": gid, "name": "other", "enabled": True},  # dup id
+            {"id": 9, "name": GROUP, "enabled": True},      # dup name
+        ],
+        "/api/domains/deny/regex": [
+            {"groups": [gid], "enabled": True},           # no domain
+            {"domain": "", "groups": [gid], "enabled": True},
+            {"domain": 42, "groups": [gid], "enabled": True},
+            {"domain": "x", "enabled": True},             # no groups
+            {"domain": "x", "groups": None, "enabled": True},
+            {"domain": "x", "groups": "1", "enabled": True},
+            {"domain": "x", "groups": ["1"], "enabled": True},
+            {"domain": "x", "groups": [True], "enabled": True},
+            {"domain": "x", "groups": [-1], "enabled": True},
+            {"domain": "x", "groups": [gid]},             # no enabled
+            {"domain": "x", "groups": [gid], "enabled": 0},
+            {"domain": "x", "groups": [gid], "enabled": True,
+             "comment": []},
+            {"domain": ".*", "groups": [gid], "enabled": True},  # dup
+        ],
+        "/api/clients": [
+            {"groups": [gid]},                            # no client
+            {"client": "", "groups": [gid]},
+            {"client": "  ", "groups": [gid]},
+            {"client": 42, "groups": [gid]},
+            {"client": OTHER_MAC},                        # no groups
+            {"client": OTHER_MAC, "groups": None},
+            {"client": OTHER_MAC, "groups": 42},
+            {"client": OTHER_MAC, "groups": [None]},
+            {"client": OTHER_MAC, "groups": [gid], "comment": 42},
+            {"client": MAC.lower(), "groups": [gid]},     # dup client
+        ],
+    }
+
+
+def _r94_variants(gid):
+    """(label, path, payload) malformed replies for every list
+    endpoint: top-level shape, missing/null/non-array value,
+    non-object and broken/duplicate elements."""
+    variants = []
+    for path, (key, valid) in _r94_valid(gid).items():
+        for label, payload in [
+                ("top-level array", []),
+                ("top-level null", None),
+                ("empty body", b""),
+                ("missing key", {}),
+                ("null value", {key: None}),
+                ("non-array value", {key: {}}),
+                ("non-object element", {key: valid + ["junk"]}),
+                ("null element", {key: valid + [None]})]:
+            variants.append(("%s %s" % (key, label), path, payload))
+        for i, broken in enumerate(_r94_broken_elements(gid)[path]):
+            variants.append(("%s broken element %d" % (key, i), path,
+                             {key: valid + [broken]}))
+    return variants
+
+
+def test_r94_check_malformed_is_unknown_not_empty():
+    ctx = Ctx()
+    try:
+        rc, _p, _o, err = ctx.ban()
+        assert rc == 0, err
+        gid = ctx.fakes[0].group_id(GROUP)
+        for label, path, payload in _r94_variants(gid):
+            ctx.fakes[0].override = {path: payload}
+            rc, payload_out, _o, _e = ctx.check()
+            bad = unit_of(payload_out, ctx.units[0])
+            good = unit_of(payload_out, ctx.units[1])
+            check("R94 check %s: unit unknown, other unit kept"
+                  % label,
+                  rc == 4 and payload_out["status"] == "unknown"
+                  and bad["success"] is False
+                  and "targets" not in bad and bad.get("error")
+                  and good["success"] is True
+                  and targets_of(good) == {("mac", MAC, True)})
+        ctx.fakes[0].override = {}
+        rc, payload, _o, err = ctx.check()
+        check("R94 check recovers once replies are valid again",
+              rc == 0 and payload["status"] == "ok"
+              and all(targets_of(unit_of(payload, u))
+                      == {("mac", MAC, True)} for u in ctx.units),
+              err)
+    finally:
+        ctx.close()
+
+
+def test_r94_normal_empty_and_absent_group_still_ok():
+    ctx = Ctx()
+    try:
+        # Genuinely empty arrays are a normal zero observation.
+        ctx.fakes[0].override = {"/api/groups": {"groups": []},
+                                 "/api/domains/deny/regex":
+                                     {"domains": []},
+                                 "/api/clients": {"clients": []}}
+        rc, payload, _o, err = ctx.check()
+        check("R94 normal empty arrays: check ok, empty targets",
+              rc == 0 and payload["status"] == "ok"
+              and all(u["success"] is True and u["targets"] == []
+                      for u in payload["units"]), err)
+        # Valid groups list without the ban group: zero managed
+        # targets, even with clients/domains present.
+        ctx.fakes[0].override = {
+            "/api/groups": {"groups": [
+                {"id": 0, "name": "Default", "comment": None,
+                 "enabled": True}]},
+            "/api/domains/deny/regex": {"domains": [
+                {"domain": ".*", "comment": "", "groups": [7],
+                 "enabled": True}]},
+            "/api/clients": {"clients": [
+                {"client": MAC, "comment": "", "groups": [7]}]}}
+        rc, payload, _o, err = ctx.check()
+        check("R94 ban group absent from valid list: ok, empty",
+              rc == 0 and payload["status"] == "ok"
+              and unit_of(payload, ctx.units[0])["targets"] == [],
+              err)
+        # But a malformed reply with no ban group is still
+        # unobservable, never a successful empty set.
+        for path in ("/api/groups", "/api/domains/deny/regex",
+                     "/api/clients"):
+            ctx.fakes[0].override = {path: {}}
+            rc, payload, _o, _e = ctx.check()
+            bad = unit_of(payload, ctx.units[0])
+            good = unit_of(payload, ctx.units[1])
+            check("R94 no-group malformed %s: unknown, other kept"
+                  % path,
+                  rc == 4 and payload["status"] == "unknown"
+                  and bad["success"] is False
+                  and "targets" not in bad
+                  and good["success"] is True
+                  and good["targets"] == [])
+    finally:
+        ctx.close()
+
+
+def test_r94_extra_fields_and_null_comment_accepted():
+    ctx = Ctx()
+    try:
+        rc, _p, _o, err = ctx.ban()
+        assert rc == 0, err
+        gid = ctx.fakes[0].group_id(GROUP)
+        # Unrelated API fields and a null comment must not make a
+        # valid observation unobservable.
+        ctx.fakes[0].override = {
+            "/api/groups": {"groups": [
+                {"id": 0, "name": "Default", "comment": None,
+                 "enabled": True, "date_added": 1},
+                {"id": gid, "name": GROUP, "comment": None,
+                 "enabled": True, "date_modified": 2}],
+                "took": 0.1},
+            "/api/domains/deny/regex": {"domains": [
+                {"id": 1, "domain": ".*", "unicode": None,
+                 "type": "deny", "kind": "regex", "comment": None,
+                 "groups": [gid], "enabled": True}]},
+            "/api/clients": {"clients": [
+                {"id": 1, "client": MAC, "name": None,
+                 "comment": None, "groups": [gid],
+                 "date_added": 1}]}}
+        rc, payload, _o, err = ctx.check()
+        check("R94 extra fields/null comment: check ok effective",
+              rc == 0
+              and targets_of(unit_of(payload, ctx.units[0]))
+              == {("mac", MAC, True)}, err)
+    finally:
+        ctx.close()
+
+
+def test_r94_ban_malformed_creates_nothing_on_that_unit():
+    ctx = Ctx()
+    try:
+        fake = ctx.fakes[0]
+        for label, path, payload in _r94_variants(1):
+            if "broken element" in label \
+                    and not label.endswith(" 0"):
+                continue  # check matrix covers every element kind
+            fake.groups = [{"id": 0, "name": "Default",
+                            "comment": "", "enabled": True}]
+            fake.next_group_id = 1
+            fake.domains = []
+            fake.clients = []
+            fake.override = {path: payload}
+            rc, payload_out, _o, _e = ctx.ban()
+            check("R94 ban %s: partial, that unit false" % label,
+                  rc == 1 and payload_out["status"] == "partial"
+                  and results_of(payload_out)
+                  == [(ctx.units[0], False), (ctx.units[1], True)])
+            check("R94 ban %s: nothing created on that unit, "
+                  "other unit banned" % label,
+                  fake.group_id(GROUP) is None
+                  and fake.domains == [] and fake.clients == []
+                  and banned(ctx.fakes[1]))
+        fake.override = {}
+        rc, _p, _o, err = ctx.ban()
+        check("R94 ban recovers once replies are valid again",
+              rc == 0 and banned(fake), err)
+        # Re-ban over a malformed reply is a failure, not an
+        # idempotent success, and leaves the ban untouched.
+        fake.override = {"/api/clients": {}}
+        rc, payload, _o, _e = ctx.ban()
+        check("R94 re-ban malformed clients: partial, ban intact",
+              rc == 1 and payload["status"] == "partial"
+              and results_of(payload)
+              == [(ctx.units[0], False), (ctx.units[1], True)]
+              and banned(fake))
+    finally:
+        ctx.close()
+
+
+def test_r94_release_malformed_is_not_a_success():
+    ctx = Ctx()
+    try:
+        rc, _p, _o, err = ctx.ban()
+        assert rc == 0, err
+        gid = ctx.fakes[0].group_id(GROUP)
+        for label, path, payload in _r94_variants(gid):
+            if "broken element" in label \
+                    and not label.endswith(" 0"):
+                continue
+            ctx.fakes[0].override = {path: payload}
+            rc, payload_out, _o, _e = ctx.release()
+            check("R94 release %s: partial, that unit false, "
+                  "ban intact there" % label,
+                  rc == 1 and payload_out["status"] == "partial"
+                  and results_of(payload_out)
+                  == [(ctx.units[0], False), (ctx.units[1], True)]
+                  and banned(ctx.fakes[0])
+                  and ctx.fakes[1].client_entry(MAC) is None)
+        ctx.fakes[0].override = {}
+        rc, _p, _o, err = ctx.release()
+        check("R94 release recovers once replies are valid again",
+              rc == 0
+              and all(f.client_entry(MAC) is None
+                      for f in ctx.fakes), err)
+    finally:
+        ctx.close()
 
 
 def main():

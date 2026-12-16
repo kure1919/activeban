@@ -83,6 +83,20 @@
 # effect. Both directions are idempotent (already-banned /
 # not-banned is success).
 #
+# List responses (groups / domains / clients) are validated
+# strictly (R94): the top level must be an object holding the
+# required key with an array value, and every element must carry
+# the fields and types the executor judges by. A malformed
+# response (missing/null/non-array value, broken or duplicate
+# element) makes that unit unobservable: check reports it
+# success:false (never a successful empty set, so the daemon
+# cannot drop its Applied record on a non-observation) and
+# ban/release fail that unit without mutating it, while other
+# units still report their verified results. A genuinely empty
+# array, and a valid groups list without the ban group, remain
+# the normal zero-target states. Unrelated extra fields are
+# ignored.
+#
 # Configuration lives in /etc/activeban/fw-target.conf (override the
 # path with ACTIVEBAN_TARGET_CONF), as PIHOLE_* keys. This script
 # PARSES the file for those keys only; it never executes it:
@@ -229,6 +243,123 @@ def ip_targets_enabled(conf):
         in ("1", "true", "yes", "on")
 
 
+# -- Pi-hole list-response validation (R94) ---------------------------
+# A malformed groups/domains/clients response must never be read as
+# an empty list: that would report a successful empty observation
+# (letting the daemon drop Applied records for bans it never saw
+# released) or a missing ban group. Every element is validated;
+# a broken element is never silently dropped from the list, since
+# the remainder would look like a complete observation. Only the
+# fields the executor judges by are required; extra fields the API
+# adds are ignored. "comment" is preserved across updates, so when
+# present it must be a string or null, but it is not required.
+def _malformed(what, detail):
+    return PiholeError("malformed Pi-hole %s response: %s"
+                       % (what, detail))
+
+
+def _list_response(resp, key):
+    """The validated array under `key`, or PiholeError. The top
+    level must be an object, the key must be present, and its
+    value must be an array (a normal empty array passes)."""
+    if not isinstance(resp, dict):
+        raise _malformed(key, "top level is not an object")
+    if key not in resp:
+        raise _malformed(key, "missing %r key" % key)
+    value = resp[key]
+    if not isinstance(value, list):
+        raise _malformed(key, "%r is not an array" % key)
+    return value
+
+
+def _is_id(value):
+    return isinstance(value, int) and not isinstance(value, bool) \
+        and value >= 0
+
+
+def _check_element(what, index, entry):
+    if not isinstance(entry, dict):
+        raise _malformed(what, "element %d is not an object" % index)
+    comment = entry.get("comment")
+    if comment is not None and not isinstance(comment, str):
+        raise _malformed(what, "element %d field 'comment' is not "
+                               "a string or null" % index)
+
+
+def _check_groups_field(what, index, entry):
+    groups = entry.get("groups")
+    if not isinstance(groups, list) \
+            or any(not _is_id(g) for g in groups):
+        raise _malformed(what, "element %d field 'groups' is not "
+                               "an array of group ids" % index)
+
+
+def _check_enabled(what, index, entry):
+    if not isinstance(entry.get("enabled"), bool):
+        raise _malformed(what, "element %d field 'enabled' is not "
+                               "a boolean" % index)
+
+
+def validate_groups(resp):
+    groups = _list_response(resp, "groups")
+    seen_ids, seen_names = set(), set()
+    for index, group in enumerate(groups):
+        _check_element("groups", index, group)
+        if not _is_id(group.get("id")):
+            raise _malformed("groups", "element %d field 'id' is "
+                                       "not a group id" % index)
+        name = group.get("name")
+        if not isinstance(name, str) or not name:
+            raise _malformed("groups", "element %d field 'name' is "
+                                       "not a non-empty string"
+                             % index)
+        _check_enabled("groups", index, group)
+        if group["id"] in seen_ids or name in seen_names:
+            raise _malformed("groups", "duplicate group id or name "
+                                       "at element %d" % index)
+        seen_ids.add(group["id"])
+        seen_names.add(name)
+    return groups
+
+
+def validate_domains(resp):
+    domains = _list_response(resp, "domains")
+    seen = set()
+    for index, entry in enumerate(domains):
+        _check_element("domains", index, entry)
+        domain = entry.get("domain")
+        if not isinstance(domain, str) or not domain:
+            raise _malformed("domains", "element %d field 'domain' "
+                                        "is not a non-empty string"
+                             % index)
+        _check_groups_field("domains", index, entry)
+        _check_enabled("domains", index, entry)
+        if domain in seen:
+            raise _malformed("domains", "duplicate domain at "
+                                        "element %d" % index)
+        seen.add(domain)
+    return domains
+
+
+def validate_clients(resp):
+    clients = _list_response(resp, "clients")
+    seen = set()
+    for index, entry in enumerate(clients):
+        _check_element("clients", index, entry)
+        client = entry.get("client")
+        if not isinstance(client, str) or not client.strip():
+            raise _malformed("clients", "element %d field 'client' "
+                                        "is not a non-empty string"
+                             % index)
+        _check_groups_field("clients", index, entry)
+        key = _client_id(client)
+        if key in seen:
+            raise _malformed("clients", "duplicate client at "
+                                        "element %d" % index)
+        seen.add(key)
+    return clients
+
+
 class Pihole:
     def __init__(self, base, password, cacert):
         self.base = base.rstrip("/")
@@ -307,8 +438,7 @@ class Pihole:
 
     # -- groups ------------------------------------------------------
     def _groups(self):
-        resp = self._request("GET", "/api/groups")
-        return resp.get("groups") or []
+        return validate_groups(self._request("GET", "/api/groups"))
 
     def find_group(self, name):
         for group in self._groups():
@@ -340,13 +470,13 @@ class Pihole:
 
     # -- deny-all entry ----------------------------------------------
     def _deny_regex_entries(self):
-        resp = self._request("GET", "/api/domains/deny/regex")
-        return resp.get("domains") or []
+        return validate_domains(
+            self._request("GET", "/api/domains/deny/regex"))
 
     def ensure_deny_all(self, gid):
         for entry in self._deny_regex_entries():
             if entry.get("domain") == DENY_REGEX:
-                if list(entry.get("groups") or []) == [gid] \
+                if entry["groups"] == [gid] \
                         and entry.get("enabled") is True:
                     return
                 err("note: reassigning existing %r deny regex to group %d"
@@ -363,7 +493,7 @@ class Pihole:
                            "groups": [gid], "enabled": True})
         for entry in self._deny_regex_entries():
             if entry.get("domain") == DENY_REGEX:
-                if list(entry.get("groups") or []) == [gid] \
+                if entry["groups"] == [gid] \
                         and entry.get("enabled") is True:
                     return
                 break
@@ -371,8 +501,17 @@ class Pihole:
 
     # -- clients -------------------------------------------------------
     def _clients(self):
-        resp = self._request("GET", "/api/clients")
-        return resp.get("clients") or []
+        return validate_clients(self._request("GET", "/api/clients"))
+
+    def _observe_all(self):
+        """(groups, domains, clients), each strictly validated
+        (R94). Read before any mutation and before concluding a
+        check, so a malformed list response fails this unit as
+        unobservable instead of being read as an empty set, a
+        missing ban group, or a successful create/update/release.
+        """
+        return self._groups(), self._deny_regex_entries(), \
+            self._clients()
 
     def get_client(self, client):
         want = _client_id(client)
@@ -381,20 +520,24 @@ class Pihole:
                 return entry
         return None
 
-    def mechanism_ok(self, gid):
+    def mechanism_ok(self, gid, groups=None, domains=None):
         """R90: is the blocking mechanism itself in effect? The ban
         group must be enabled and the deny-all regex entry must
         exist, be enabled, and be assigned to exactly that group.
-        Membership alone is not a working block."""
-        group_ok = any(group.get("id") == gid
-                       and group.get("enabled") is True
-                       for group in self._groups())
-        if not group_ok:
+        Membership alone is not a working block. A malformed list
+        raises (R94) instead of reading as mechanism-off: the
+        unit is unobservable, not merely ineffective."""
+        if groups is None:
+            groups = self._groups()
+        if not any(group["id"] == gid and group["enabled"] is True
+                   for group in groups):
             return False
-        return any(entry.get("domain") == DENY_REGEX
-                   and list(entry.get("groups") or []) == [gid]
-                   and entry.get("enabled") is True
-                   for entry in self._deny_regex_entries())
+        if domains is None:
+            domains = self._deny_regex_entries()
+        return any(entry["domain"] == DENY_REGEX
+                   and entry["groups"] == [gid]
+                   and entry["enabled"] is True
+                   for entry in domains)
 
     def managed_clients(self, group_name):
         """(group id or None, [(type, value, effective), ...]) for
@@ -403,18 +546,25 @@ class Pihole:
         is zero managed targets, not an error (a later ban creates
         it). Unmanaged clients (not in the ban group) are never
         returned."""
-        gid = self.find_group(group_name)
+        # All three lists are validated even when the ban group
+        # is absent (R94): a malformed domains/clients response
+        # is unobservable, not a successful empty set. Only a
+        # valid groups list without the ban group is the normal
+        # zero-target state.
+        groups, domains, clients = self._observe_all()
+        gid = next((group["id"] for group in groups
+                    if group["name"] == group_name), None)
         if gid is None:
             return None, []
-        mechanism = self.mechanism_ok(gid)
+        mechanism = self.mechanism_ok(gid, groups, domains)
         managed = []
-        for entry in self._clients():
-            groups = list(entry.get("groups") or [])
-            if gid not in groups:
+        for entry in clients:
+            entry_groups = entry["groups"]
+            if gid not in entry_groups:
                 continue
-            ctype, value = classify_client(entry.get("client"))
+            ctype, value = classify_client(entry["client"])
             managed.append((ctype, value,
-                            mechanism and groups == [gid]))
+                            mechanism and entry_groups == [gid]))
         return gid, managed
 
     def _put_client(self, stored_client, comment, groups):
@@ -423,10 +573,14 @@ class Pihole:
                       {"comment": comment, "groups": groups})
 
     def apply_ban(self, client, group_name):
+        # Validate every list before creating/updating anything
+        # (R94): a malformed response fails this unit with no
+        # mutation, never a mistaken creation/update success.
+        self._observe_all()
         gid = self.ensure_group(group_name)
         self.ensure_deny_all(gid)
         entry = self.get_client(client)
-        if entry is not None and list(entry.get("groups") or []) == [gid]:
+        if entry is not None and entry["groups"] == [gid]:
             return
         if entry is not None:
             self._put_client(entry["client"],
@@ -436,7 +590,7 @@ class Pihole:
                           {"client": client, "comment": ENTRY_COMMENT,
                            "groups": [gid]})
         after = self.get_client(client)
-        if after is None or list(after.get("groups") or []) != [gid]:
+        if after is None or after["groups"] != [gid]:
             raise PiholeError(
                 "post-state check failed: client not exclusively "
                 "in ban group")
@@ -446,11 +600,15 @@ class Pihole:
                 "regex not in effect")
 
     def apply_release(self, client, group_name):
+        # As in apply_ban: validate every list first (R94), so a
+        # malformed response cannot be read as "not banned" and
+        # mistaken for a successful release.
+        self._observe_all()
         gid = self.find_group(group_name)
         entry = self.get_client(client)
         if entry is None:
             return
-        groups = list(entry.get("groups") or [])
+        groups = entry["groups"]
         if gid is None or gid not in groups:
             return
         rest = [g for g in groups if g != gid]
@@ -461,7 +619,7 @@ class Pihole:
             self._request("DELETE",
                           "/api/clients/" + quote(entry["client"], safe=""))
         after = self.get_client(client)
-        if after is not None and gid in list(after.get("groups") or []):
+        if after is not None and gid in after["groups"]:
             raise PiholeError(
                 "post-state check failed: client still in ban group")
 

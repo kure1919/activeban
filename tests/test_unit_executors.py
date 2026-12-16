@@ -388,6 +388,29 @@ with tempfile.TemporaryDirectory() as tmp:
           and "multi" not in d2.state.data["applied"]
           and res["confirmed"])
 
+# R93 retiring: enabled=false but still in registry keeps releasing
+# self + unowned bans; no new desired is accepted for it.
+with tempfile.TemporaryDirectory() as tmp:
+    d, state = make_daemon(tmp, release_unowned=True)
+    ban(d)
+    mac2 = "AA:BB:CC:DD:EE:11"
+    cur = json.load(open(state))
+    for u in ("u1", "u2"):
+        cur[u]["mac:" + mac2] = int(time.time()) + 3600
+    json.dump(cur, open(state, "w"))
+    shim = os.path.join(tmp, "exec-multi.sh")
+    d2, state2 = make_daemon(tmp, executors={
+        "multi": {"enabled": False, "command": shim,
+                  "release_unowned": True}})
+    check("R93 disabled executor not permitted for new desired",
+          not d2.permitted("multi", MAC))
+    d2.tick()
+    res = d2.reconcile_once()["multi"]
+    check("R93 disabled-in-registry releases self + unowned",
+          json.load(open(state2)) == {"u1": {}, "u2": {}}
+          and "multi" not in d2.state.data["applied"]
+          and res["confirmed"])
+
 # policy validation: interface/units/legacy keys and bad timeout
 for bad in ({"interface": "unit"}, {"units": ["u1"]},
             {"timeout_seconds": "60"}, {"timeout_seconds": True},

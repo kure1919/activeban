@@ -1036,6 +1036,8 @@ class Daemon:
     def __init__(self, policy):
         self.policy = policy
         self.log = Log(LOG_PATH)
+        self.trigger_classes = self._normalize_trigger_classes(
+            policy.get("trigger_classes"))
         self.registry = validate_executors(policy)
         self.state = State()
         self.runner = ExecutorRunner(self.log, policy, self.registry)
@@ -1092,6 +1094,51 @@ class Daemon:
         # 起動時全体照合は Reconcile スレッドが担当する。
         with self.state.lock:
             self._sweep_revoked(self._ident_snap)
+
+    def _normalize_trigger_classes(self, raw):
+        """R97: trigger_classes の設定異常で daemon を起動不能に
+        せず、警告して normal へ正規化する。許可クラスは
+        SEVERITY の既存集合のみ。"""
+        if raw is None:
+            return {}
+        if not isinstance(raw, dict):
+            self.log.write("trigger_classes_config_warning",
+                           setting="trigger_classes",
+                           value_type=type(raw).__name__,
+                           applied="normal")
+            return {}
+        out = {}
+        for trigger, tclass in raw.items():
+            if not isinstance(trigger, str) or not trigger:
+                self.log.write("trigger_classes_config_warning",
+                               setting="trigger_classes",
+                               trigger=repr(trigger),
+                               applied="normal")
+                continue
+            if tclass not in SEVERITY:
+                self.log.write("trigger_classes_config_warning",
+                               setting="trigger_classes.%s" % trigger,
+                               trigger=trigger, value=repr(tclass),
+                               applied="normal")
+                out[trigger] = "normal"
+            else:
+                out[trigger] = tclass
+        return out
+
+    def _trigger_class(self, trigger):
+        """R97: trigger→class の単一解決経路。未登録は警告して
+        normal。不正型は受付側で拒否する前提だが、ここでも
+        例外にせず normal とする。"""
+        if not isinstance(trigger, str):
+            self.log.write("trigger_unregistered_warning",
+                           trigger=repr(trigger), applied="normal")
+            return "normal"
+        tclass = self.trigger_classes.get(trigger)
+        if tclass is None:
+            self.log.write("trigger_unregistered_warning",
+                           trigger=trigger, applied="normal")
+            return "normal"
+        return tclass
 
     # --- 同定スナップショット（状態ロック外で読み、参照を交換） ---
 
@@ -1429,6 +1476,11 @@ class Daemon:
         test クラスと TTL 満了では加算しない。hold は期限で解除
         されず unhold で解除・累積リセットされる。
 
+        R96: HOLD 閾値は MAC 単位で、既存クラス別 count の合計で
+        判定する。req はエピソードごとに一意で、同一 req の命令は
+        単一 trigger_class を持つ（反復 REPORT で class は変わらず、
+        暫定合流も元の req/class を引き継ぐ）ため、クラス別 counted
+        の和集合で二重計上を防げる。schema は変更しない。
         R41: 累積はエピソード（MAC・trigger_class・req）単位。
         計上済みエピソードは cooldown レコード内の counted に
         永続化し、個別解除が再起動を挟んでも二重加算しない。
@@ -1456,7 +1508,11 @@ class Daemon:
             prev = cd.get(tclass, {})
             counted = list(prev.get("counted") or [])
             count = prev.get("count", 0)
-            if episode in counted:
+            already = episode in counted or any(
+                isinstance(r, dict)
+                and episode in (r.get("counted") or [])
+                for r in cd.values())
+            if already:
                 # 同一エピソードの残り executor の解除。累積は
                 # 増やさないが、抑制期限は最後の解除から測る。
                 self.log.write("cooldown_episode_already_counted",
@@ -1465,12 +1521,16 @@ class Daemon:
             else:
                 count += 1
                 counted.append(episode)
-                if count >= self.policy.get("flap_threshold", 2):
+                total = count + sum(
+                    r.get("count", 0) for cls, r in cd.items()
+                    if cls != tclass and cls != "test"
+                    and isinstance(r, dict))
+                if total >= self.policy.get("flap_threshold", 2):
                     data["holds"][mac] = {
                         "since": now(),
-                        "reason": f"release repeated {count} times"}
-                    self.log.write("hold_set", mac=mac, count=count)
-                    hold_info = (count,
+                        "reason": f"release repeated {total} times"}
+                    self.log.write("hold_set", mac=mac, count=total)
+                    hold_info = (total,
                                  (rec.get("device") or {}).get("name"))
             # R47: 人間解除由来の抑制期限は後続の LLM 解除で
             # 弱めない。同一深刻度でも human_until を保持し、
@@ -2316,14 +2376,14 @@ class Daemon:
 
     def _accept_ban(self, mac, executor_ids, origin, reason, trigger,
                     ttl, evidence, device, ip, detector_id=None,
-                    observation=None):
+                    observation=None, tclass=None):
         """命令を candidate へ適用して永続化する（state.lock 内）。
         物理執行は Reconcile スレッドが行う。応答の成功は受理・
         永続化成功を意味し、applied/confirmed とは区別する。"""
         snap = self._ident_cached()
         evidence = self._clean_evidence(evidence)
-        tclass = self.policy.get("trigger_classes", {}).get(
-            trigger, "normal")
+        if tclass is None:
+            tclass = self._trigger_class(trigger)
         report = {"ts": now(), "detector_id": detector_id,
                   "trigger": trigger,
                   "trigger_class": tclass, "reason": reason,
@@ -2536,7 +2596,7 @@ class Daemon:
 
     def _accept_provisional(self, ip, origin, reason, trigger, ttl,
                             evidence, device, detector_id=None,
-                            report_id=None):
+                            report_id=None, tclass=None):
         """MAC 不明 IP の暫定執行（nft-wan のみ、§2/D02/D03）。
         state.lock 内で永続化のみ行い、物理執行は Reconcile へ委ねる。"""
         nip = _norm_ip(ip)
@@ -2565,8 +2625,8 @@ class Daemon:
         if nip in self.wan_protection_set(snap):
             self.log.write("refuse_provisional_protected", ip=nip)
             return {"ok": False, "error": "protected ip"}
-        tclass = self.policy.get("trigger_classes", {}).get(
-            trigger, "normal")
+        if tclass is None:
+            tclass = self._trigger_class(trigger)
         report = {"ts": now(), "detector_id": detector_id,
                   "trigger": trigger, "trigger_class": tclass,
                   "reason": reason, "evidence": evidence}
@@ -3687,6 +3747,24 @@ class Daemon:
                         entry["observations"] = list(
                             data.get("observations", {}).get(mac, []))
                         pend.append(entry)
+            # R98: machine 暫定 BAN も事後検証対象。通常 BAN とは
+            # provisional_id で区別し、MAC 履歴・観測は紐づけない。
+            for pid, rec in data["provisional"].items():
+                if rec.get("origin") == "machine" \
+                        and rec.get("verified") is None \
+                        and rec["expires_at"] > now():
+                    entry = dict(rec)
+                    entry["provisional"] = True
+                    entry["provisional_id"] = pid
+                    entry["mac"] = None
+                    entry["identity_unresolved"] = True
+                    entry.setdefault("reports", [])
+                    entry.setdefault("reports_truncated", False)
+                    entry["verification_hold"] = \
+                        self._verification_hold_reason(rec)
+                    entry["history"] = []
+                    entry["observations"] = []
+                    pend.append(entry)
             return {"ok": True, "pending": pend}
         if cmd in ("report", "ban"):
             # 機械は report のみ、LLM は report/ban とも不可（C03）。
@@ -3839,8 +3917,9 @@ class Daemon:
         name = device.get("name")
         trigger = msg.get("trigger",
                           "manual" if cmd == "ban" else "behavior")
-        tclass = self.policy.get("trigger_classes", {}).get(
-            trigger, "normal")
+        if not isinstance(trigger, str):
+            return {"ok": False, "error": "bad trigger"}
+        tclass = self._trigger_class(trigger)
         try:
             ttl = int(msg.get("ttl") or
                       self.policy.get("default_ttl_seconds", 21600))
@@ -3888,7 +3967,8 @@ class Daemon:
                     detector_id=detector_id,
                     report_id=(msg.get("report_id")
                                if role == "machine"
-                               and cmd == "report" else None))
+                               and cmd == "report" else None),
+                    tclass=tclass)
                 if res is not None:
                     if res.get("result") == "banned" \
                             and role == "machine":
@@ -4012,7 +4092,7 @@ class Daemon:
                                msg.get("reason", ""), trigger, ttl,
                                msg.get("evidence"), reported_device, ip,
                                detector_id=detector_id,
-                               observation=observation)
+                               observation=observation, tclass=tclass)
         if res.get("result") == "banned" and role == "machine":
             self._notify(
                 self.msg["banned"].format(
@@ -4119,7 +4199,95 @@ class Daemon:
                     reason=rep["reason"]))
         return res
 
+    def _cmd_verdict_provisional(self, msg):
+        """R98: 暫定 BAN への VERDICT。provisional_id・req・gen・
+        executor を厳密照合し、現在有効な同一 machine 命令だけに
+        適用する。IP だけの解除・通常 BAN へのフォールバックは
+        認めない。RELEASE は対象暫定命令のみ削除し、cooldown・
+        flap・HOLD は作らない。KEEP は verified 更新のみ。"""
+        pid = msg.get("provisional_id")
+        req = msg.get("req")
+        gen = msg.get("gen")
+        requested = self._requested_executors(msg)
+        if not isinstance(pid, str) or not pid or not req \
+                or gen is None or requested is None:
+            return {"ok": False, "error": "provisional verdict "
+                    "requires provisional_id, executors, req and gen"}
+        try:
+            gen = int(gen)
+        except (TypeError, ValueError):
+            return {"ok": False, "error": "bad gen"}
+        if msg.get("mac"):
+            return {"ok": False, "error": "ambiguous verdict: "
+                    "provisional_id with mac"}
+        rec = self.state.data["provisional"].get(pid)
+        if rec is None or rec.get("id") != pid \
+                or rec.get("origin") != "machine" \
+                or rec["expires_at"] <= now() \
+                or rec.get("req") != req \
+                or int(rec.get("gen", 1)) != gen \
+                or not isinstance(requested, (list, tuple)) \
+                or list(requested) != [rec.get("executor")] \
+                or rec.get("executor") not in self.registry \
+                or not self.registry[rec["executor"]]["enabled"]:
+            self.log.write("refuse_stale_provisional_verdict",
+                           provisional_id=pid, req=req)
+            return {"ok": False, "error": "stale verdict: no "
+                    "matching machine provisional ban"}
+        verdict = msg.get("verdict")
+        if verdict not in ("keep", "release"):
+            return {"ok": False, "error": "bad verdict"}
+        hold = self._verification_hold_reason(rec)
+        if hold and not (hold == "forced_keep" and verdict == "keep"):
+            self.log.write("verdict_held", provisional_id=pid,
+                           ip=rec["ip"], hold=hold)
+            return {"ok": False,
+                    "error": "verification held: " + hold,
+                    "verification_hold": hold}
+        reason = msg.get("reason", "")
+        history_based = bool(msg.get("history_based"))
+        data = self._candidate()
+        target = data["provisional"].get(pid)
+        if target is None or target.get("req") != req \
+                or int(target.get("gen", 1)) != gen:
+            return {"ok": False, "error": "stale verdict: no "
+                    "matching machine provisional ban"}
+        if verdict == "release":
+            del data["provisional"][pid]
+        else:
+            target["verified"] = {"by": "llm", "at": now(),
+                                  "reason": reason}
+        if not self._commit(data):
+            return {"ok": False, "error": "state save failed"}
+        label = "provisional [%s]" % rec["ip"]
+        if verdict == "release":
+            self.log.write("verdict_release_provisional",
+                           provisional_id=pid, ip=rec["ip"],
+                           reason=reason,
+                           history_based=history_based)
+            template = ("verdict_release_history" if history_based
+                        else "verdict_release")
+            self._notify(self.msg[template].format(
+                label=label, detected=rec["reason"], reason=reason))
+            return {"ok": True, "result": "released",
+                    "provisional": True, "provisional_id": pid,
+                    "released": [rec["executor"]],
+                    "accepted": [rec["executor"]],
+                    "enforcement": "pending", "partial": None,
+                    "applied": False, "confirmed": False}
+        self.log.write("verdict_keep_provisional",
+                       provisional_id=pid, ip=rec["ip"],
+                       reason=reason)
+        self._notify(self.msg["verdict_keep"].format(
+            label=label, detected=rec["reason"], reason=reason,
+            expires=rec["expires_at"]))
+        return {"ok": True, "result": "kept", "provisional": True,
+                "provisional_id": pid,
+                "executors": [rec["executor"]]}
+
     def _cmd_verdict(self, role, msg):
+        if msg.get("provisional_id") is not None:
+            return self._cmd_verdict_provisional(msg)
         mac = norm_mac(msg.get("mac", ""))
         cmds = self.state.data["bans"].get(mac or "", {})
         if not cmds:
@@ -4141,8 +4309,11 @@ class Daemon:
                 continue
             if rec.get("req") != req:
                 continue
-            if int(rec.get("gen", 1)) != int(gen):
-                continue
+            try:
+                if int(rec.get("gen", 1)) != int(gen):
+                    continue
+            except (TypeError, ValueError):
+                return {"ok": False, "error": "bad gen"}
             targets.append(eid)
         if not targets:
             self.log.write("refuse_stale_verdict", mac=mac, req=req)
@@ -4736,7 +4907,8 @@ def _verification_material(rec):
         else:
             observations.append(obs)
     return json.dumps(
-        [reports, rec.get("reports_truncated"),
+        [rec.get("provisional_id"), reports,
+         rec.get("reports_truncated"),
          rec.get("verification_hold"), rec.get("trigger"),
          rec.get("reason"), rec.get("evidence"), rec.get("ip"),
          rec.get("device"), observations],
@@ -4792,7 +4964,8 @@ def verify_loop(once=False):
             # MAC/req/gen でも REPORT が異なれば別々に検証し、
             # verdict の適用先 executor もそのグループに限る。
             # req/gen 照合自体は維持する。
-            key = (rec["mac"], rec.get("req"), rec.get("gen", 1),
+            key = (rec.get("provisional_id") or rec.get("mac"),
+                   rec.get("req"), rec.get("gen", 1),
                    _verification_material(rec))
             episodes.setdefault(key, []).append(rec)
         for (mac_key, req_key, gen_key, _material), recs \
@@ -4808,11 +4981,20 @@ def verify_loop(once=False):
                 continue
             system = compose_verify_prompt(lang, prompts)
             reported = rec.get("device") or {}
-            profile, id_source, candidates = resolve_profile(
-                profiles, rec["mac"], rec.get("ip"),
-                reported.get("name"))
+            if rec.get("provisional_id"):
+                # R98: MAC 未同定。別端末 profile を推測で紐づけない。
+                profile, id_source, candidates = \
+                    None, "unresolved", []
+            else:
+                profile, id_source, candidates = resolve_profile(
+                    profiles, rec["mac"], rec.get("ip"),
+                    reported.get("name"))
             payload = {
-                "device": {"mac": rec["mac"], "ip": rec.get("ip"),
+                "provisional": bool(rec.get("provisional_id")),
+                "provisional_id": rec.get("provisional_id"),
+                "identity_unresolved": bool(
+                    rec.get("identity_unresolved")),
+                "device": {"mac": rec.get("mac"), "ip": rec.get("ip"),
                            "name": reported.get("name"),
                            "profile": profile,
                            "identity_source": id_source,
@@ -4837,12 +5019,18 @@ def verify_loop(once=False):
                 with urllib.request.urlopen(req, timeout=60) as resp:
                     out = json.loads(resp.read().decode())
                 verdict = json.loads(out["choices"][0]["message"]["content"])
-                call({"cmd": "verdict", "mac": rec["mac"],
-                      "req": req_key, "gen": gen_key,
-                      "executors": [r["executor"] for r in recs],
-                      "verdict": verdict.get("verdict", "keep"),
-                      "reason": str(verdict.get("reason", ""))[:500],
-                      "history_based": bool(verdict.get("history_based"))})
+                verdict_msg = {
+                    "cmd": "verdict", "req": req_key, "gen": gen_key,
+                    "executors": [r["executor"] for r in recs],
+                    "verdict": verdict.get("verdict", "keep"),
+                    "reason": str(verdict.get("reason", ""))[:500],
+                    "history_based": bool(verdict.get("history_based"))}
+                if rec.get("provisional_id"):
+                    verdict_msg["provisional_id"] = \
+                        rec["provisional_id"]
+                else:
+                    verdict_msg["mac"] = rec["mac"]
+                call(verdict_msg)
             except Exception as e:
                 # API が落ちている間はバンを維持する（解除側に倒さない）
                 detail = ""
@@ -4852,7 +5040,8 @@ def verify_loop(once=False):
                             "utf-8", "replace")[:300].replace("\n", " ")
                     except Exception:
                         pass
-                print(f"verify failed for {rec['mac']}: {e}{detail}",
+                print(f"verify failed for "
+                      f"{rec.get('mac') or rec.get('ip')}: {e}{detail}",
                       file=sys.stderr)
         if once:
             return

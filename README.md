@@ -85,11 +85,19 @@ derived from the **Unix UID of the client connecting to the daemon's socket**
 Rules:
 
 - **Hierarchy**: human > llm > machine. The LLM is verdict-only: it can
-  release a machine ban only through a `verdict` carrying the episode
-  `req`/`gen`, never by direct `release`, and never a human or
-  provisional ban. A release by a higher authority puts the device in **cooldown**
-  (default 24 h): the same trigger class cannot re-ban it, and the refusal
-  is logged. Only a *heavier* trigger class or a human can break a cooldown.
+  release a machine ban — including a machine provisional IP ban
+  (MAC not yet identified) — only through a `verdict` carrying the
+  episode `req`/`gen` (a provisional verdict must also match
+  `provisional_id` and `executor` exactly), never by direct
+  `release`, and never a human ban. A provisional KEEP does not
+  extend the TTL, and a provisional RELEASE removes only that
+  provisional command, creating no cooldown, flap count, or HOLD;
+  once the MAC is identified and the ban merges into a normal MAC
+  ban, normal verification applies. A release of a normal ban by a
+  higher authority puts the device in **cooldown** (default 24 h):
+  the same trigger class cannot re-ban it, and the refusal is
+  logged. Only a *heavier* trigger class or a human can break a
+  cooldown.
 - **Flap damping**: if releases repeat for one device (default 2), automatic
   response for that device stops and the case is escalated to the human.
   The count is per ban episode (`req`) and trigger class: releasing

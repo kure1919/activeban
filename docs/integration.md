@@ -374,8 +374,8 @@ Commands implemented by the daemon are:
 | `report` | intended for `machine` | Submit a detection event for immediate ban. |
 | `ban` | `human` | Manual ban. |
 | `release` | `human` | Release a ban. The LLM is verdict-only and cannot release directly (IPC contract change, R34). |
-| `verdict` | `llm` | Submit the post-ban LLM verdict. |
-| `pending` | `llm`, `human` | List machine bans awaiting verification. |
+| `verdict` | `llm` | Submit the post-ban LLM verdict (normal or machine provisional ban). |
+| `pending` | `llm`, `human` | List machine bans awaiting verification, including machine provisional IP bans. |
 | `status` | any recognized role | Return bans, cooldowns, and holds. |
 | `unhold` | `human` | Clear a hold and cooldowns for a MAC. |
 | `reverify` | `human` | Return a judged machine ban to `pending` so the verify loop judges it again (e.g. after a prompt or profile fix). |
@@ -795,10 +795,12 @@ rollback. A human ban replaces a machine ban outright (no expiry
 max, no revival of the old machine ban). Release is command
 deletion; re-ban suppression stays with the existing cooldown/hold
 rules. Roles are enforced per operation: machine = report only,
-LLM = verdict only (release/keep of machine bans, verdicts must carry
-the episode `req`/`gen` from `pending`; direct `release` by the LLM
-is refused, so it cannot bypass the req/gen match or the
-truncated-report / unknown-detector / human-ban / provisional-ban
+LLM = verdict only (release/keep of machine bans, including machine
+provisional IP bans; verdicts must carry the episode `req`/`gen` from
+`pending`, and a provisional verdict must additionally match
+`provisional_id` and `executor` exactly — see "Provisional IP bans"
+below. Direct `release` by the LLM is refused, so it cannot bypass
+those matches or the truncated-report / unknown-detector / human-ban
 restrictions — IPC contract change, R34), human = ban/release/unhold.
 Human release and TTL expiry are unaffected by the verdict holds.
 Cooldown suppression (`until`) and flap release accumulation
@@ -843,8 +845,37 @@ unit list in policy.
 are rejected whole; there is no partial adoption or fallback.
 Disabling an executor, excluding a device, or adding it to
 `do_not_block` cancels its commands and releases the physical
-state; re-permitting never revives an old command. Keep an
-executor's definition until its residual bans are released.
+state; re-permitting never revives an old command.
+
+**Retiring an executor (R93).** Do not start by deleting the registry
+entry. First set `enabled: false` and keep the entry, its command,
+and its related configuration in place: no new desired bans are then
+accepted for it, its existing commands are cancelled, and reconcile
+keeps running for the still-registered executor, releasing the
+residual physical bans. Wait until that release is complete: the
+self-applied records are gone and — when `release_unowned: true` —
+a successful `check` also confirms that no unowned bans (observed
+bans with no self-applied record) remain as release targets. A
+`check` error, an `unknown` result, or a unit that cannot be
+observed is **not** completion; keep the entry registered and let
+reconcile retry (fixing the observation failure if needed) rather
+than treating the unobserved state as empty. In `status` terms this
+is: no applied entry remains for the executor and its reconcile
+result is confirmed (for `release_unowned: true`, confirmation
+already requires that no undesired observed bans remain). Only after
+release completion is confirmed and no reconcile operation for the
+executor is still in progress may the registry entry, its related
+configuration, and its command be removed. With
+`release_unowned: false` this procedure changes nothing about
+unowned bans: they are not released, before or during retirement
+(the existing contract), so any that must go need manual removal.
+If an executor is deleted from the registry without this procedure,
+continued release of its unowned bans is **not guaranteed** — once
+its self-applied records are gone (or if it never had any), nothing
+keeps it in reconciliation, and an unowned ban on an enforcement
+mechanism without a physical TTL can remain indefinitely. In that
+case check the enforcement state manually and release any residual
+bans by hand.
 
 **Breaking change — no compatibility.** A policy containing the old
 `ban_cmd` / `release_cmd` / `legacy_executor` keys, an `interface`
@@ -852,11 +883,13 @@ key, or a unit list is rejected at startup, as is a state file whose
 schema is not the current version (3). There is no migration, no
 automatic restore, and no legacy executor. Update procedure: back
 up `policy.json` and `state.json` before deploying; draining is
-recommended (disable the executors, let reconcile release every
-self-applied ban, confirm the applied records are empty, then
-switch). If you initialise state, release existing self-applied
-bans first — never delete only the release-responsibility records,
-or physical bans remain with nobody left to release them. To roll
+recommended (disable the executors while keeping them registered,
+let reconcile release every self-applied ban — and, for
+`release_unowned: true` executors, every unowned ban too, per the
+retirement procedure above — confirm the applied records are empty
+and no release targets remain, then switch). If you initialise
+state, release existing self-applied bans first — never delete only
+the release-responsibility records, or physical bans remain with nobody left to release them. To roll
 back, restore the old binary, the old policy, and the backed-up
 state together; never mix generations.
 
@@ -896,11 +929,15 @@ by reconcile, never rolled back. Shipped executors:
   is done.
 
 Applied records are per unit and carry a copy of the executor's
-`command`, `timeout_seconds`, and `release_unowned`, so a retired
-executor (removed from the registry) keeps being observed and
-released through its copied command — including unowned bans when
-the copied `release_unowned` is `true` — until its records are
-gone. No separate persistent area is kept for retired executors.
+`command`, `timeout_seconds`, and `release_unowned`, so an executor
+removed from the registry keeps being observed and released through
+its copied command only while those records remain — including
+unowned bans when the copied `release_unowned` is `true`. That
+residual path is not a retirement procedure: once the self-applied
+records are gone (or if there never were any), an unowned ban whose
+release failed, or was never attempted, is no longer reconciled.
+Retire executors by the `enabled: false` procedure above instead.
+No separate persistent area is kept for retired executors.
 `not_applicable` (rc 3) is a whole-command result and is never
 persisted.
 
@@ -915,12 +952,37 @@ When the collector later identifies the MAC, the provisional
 command merges into the MAC command under the normal authority and
 cooldown rules, keeping its absolute expiry.
 
-Provisional bans are deliberately NOT sent to LLM verification
-(review R16): they recover by TTL expiry, by protection discovery
+A machine provisional ban is part of LLM post-ban verification
+(R98, replacing the former R16 exclusion): it appears in `pending`,
+distinguished from a normal MAC ban by its `provisional_id`, with
+the MAC explicitly unidentified — no other device's profile or
+history is guessed onto it, and insufficient material means the ban
+is kept/held, as usual. The existing verification holds (truncated
+reports, unknown/unregistered detector, missing detector prompt,
+and the like) apply unchanged; an unidentified MAC alone is not a
+reason to exclude it. The LLM answers with the same `verdict`
+mechanism (KEEP / RELEASE) and still has no direct `release`
+(R34). A provisional verdict is applied only when `provisional_id`,
+`req`, `gen`, and `executor` all match a currently valid machine
+provisional command exactly; the IP alone is never the command's
+identity, and there is no fallback to a normal ban or to another
+command for the same IP. Human provisional bans, expired commands,
+and stale `req`/`gen` are refused, as for normal bans. KEEP only
+marks the command verified: it creates no new ban and does not
+extend the TTL. RELEASE deletes only that one provisional command
+(desired state); the physical release is left to reconcile, and
+other provisional commands or a normal MAC ban for the same IP are
+untouched, so the physical block can remain if another desired ban
+still covers it. Because the MAC is unidentified, a provisional
+RELEASE creates no cooldown, flap count, or HOLD; a later report
+may therefore ban the IP again under the usual acceptance rules.
+The other recovery paths remain: TTL expiry, protection discovery
 (the IP turns out to belong to a protected/non-permitted device),
-by merge into a MAC command (after which normal verification
-applies), or by manual release. This avoids verifying an episode
-whose device identity is unknown; the TTL bounds the exposure.
+and manual release. Once the collector identifies the MAC and the
+command merges into a MAC command, a verdict issued against the
+provisional command no longer applies; from then on the merged ban
+is verified as a normal MAC ban, with the normal cooldown/flap/HOLD
+rules.
 
 Collector configuration notes: `collector.interfaces` (interface ->
 CIDR list) is required for the neighbor feed; without it the
