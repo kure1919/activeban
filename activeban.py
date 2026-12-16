@@ -364,6 +364,12 @@ def validate_executors(policy):
     の内部時間予算（Pi-hole 24秒、nft-wan SSH 25秒）より長く、
     部分成功の結果が daemon の打ち切りで失われないための値
     （R91）。個別・共通で短く設定するとその保証は無くなる。
+    release_unowned（既定 false、R87）は、自己執行記録のない
+    観測 BAN も desired が無いときに解除対象へ含めるかどうか。
+    daemon は executor の種類・物理 TTL の有無・執行領域の
+    内部構造を意識せず、この boolean だけで判定する。true は
+    CHECK が当該 executor 専用の執行領域だけを報告することが
+    前提で、起動前から存在する未所有 BAN も解除対象になる。
     """
     for key in ("ban_cmd", "release_cmd", "legacy_executor"):
         if key in policy:
@@ -383,16 +389,19 @@ def validate_executors(policy):
             raise ValueError("executors.%s must be an object" % eid)
         unknown = set(cfg) - {"enabled", "command", "target_all",
                               "include", "exclude", "target_type",
-                              "timeout_seconds"}
+                              "timeout_seconds", "release_unowned"}
         if unknown:
             raise ValueError("executors.%s has unknown keys: %s"
                              % (eid, sorted(unknown)))
         enabled = cfg.get("enabled", True)
         target_all = cfg.get("target_all", True)  # 既定は暗黙の全許可
+        release_unowned = cfg.get("release_unowned", False)
         if not isinstance(enabled, bool) \
-                or not isinstance(target_all, bool):
-            raise ValueError("executors.%s enabled/target_all must be "
-                             "boolean" % eid)
+                or not isinstance(target_all, bool) \
+                or not isinstance(release_unowned, bool):
+            raise ValueError(
+                "executors.%s enabled/target_all/release_unowned "
+                "must be boolean" % eid)
         command = cfg.get("command")
         if enabled and (not isinstance(command, str)
                         or not command.startswith("/")):
@@ -419,7 +428,8 @@ def validate_executors(policy):
             "exclude": _norm_mac_list(cfg.get("exclude"),
                                       "executors.%s.exclude" % eid),
             "target_type": target_type,
-            "timeout_seconds": timeout}
+            "timeout_seconds": timeout,
+            "release_unowned": release_unowned}
     return registry
 
 
@@ -898,12 +908,17 @@ def validate_state(data):
         raise ValueError("state.seq must be an integer")
     for eid, entry in data["applied"].items():
         if not isinstance(entry, dict) \
-                or set(entry) - {"command", "timeout_seconds", "units"} \
+                or set(entry) - {"command", "timeout_seconds",
+                                 "release_unowned", "units"} \
                 or not isinstance(entry.get("units"), dict):
             raise ValueError("state.applied.%s is malformed" % eid)
         if entry.get("command") is not None and \
                 not isinstance(entry["command"], str):
             raise ValueError("state.applied.%s.command malformed" % eid)
+        if "release_unowned" in entry and \
+                not isinstance(entry["release_unowned"], bool):
+            raise ValueError(
+                "state.applied.%s.release_unowned malformed" % eid)
         for unit, urec in entry["units"].items():
             if not _valid_unit_id(unit) \
                     or not isinstance(urec, dict) \
@@ -2899,11 +2914,15 @@ class Daemon:
         計画（Unit×対象）:
           desired有・absent/非有効        -> BAN
           desired有・present・自己・期限不一致 -> BAN（期限更新）
-          desired有・present・外部          -> 静観（F12）
+          desired有・present・未所有        -> 静観
           desired無・present・自己          -> RELEASE
-          desired無・present・外部          -> 触れない
+          desired無・present・未所有        -> release_unowned が
+            true の executor だけ RELEASE、false は静観（R87）
           unknown/消失Unit                 -> 操作なし、記録保持
-        Applied 記録の削除は RELEASE 成功・absent 観測のみ（F30）。
+        未所有 BAN を観測しただけでは Applied を生成せず、結果
+        不明だった BAN の履歴も管理しない。RELEASE 失敗は次周期
+        CHECK で再判定する。Applied 記録の削除は RELEASE 成功・
+        absent 観測のみ（F30）。
         not_applicable は永続記録を作らない（対象種別は policy の
         target_type で決まるため通常は発生せず、発生時は失敗として
         見える形で次周期再判定する）。
@@ -2941,6 +2960,13 @@ class Daemon:
             entry["command"] = cfg["command"]
         if cfg:
             entry["timeout_seconds"] = cfg["timeout_seconds"]
+            # 退役 executor（registry から削除済み）でも既存
+            # Applied の実行情報複写で判定できるよう、command /
+            # timeout と同じく entry へ複写する（R87 §6）。新規の
+            # 永続管理領域は作らない。記録が無い退役 executor は
+            # 照合対象自体にならない。
+            entry["release_unowned"] = cfg["release_unowned"]
+        release_unowned = entry.get("release_unowned", False)
         units_applied = entry.setdefault("units", {})
         timeout = entry.get("timeout_seconds")
         desired = self._desired_targets(data, eid, snap)
@@ -2975,6 +3001,18 @@ class Daemon:
                 persist_failed = True
                 self.log.write("applied_save_failed", executor=eid)
             return ok
+
+        # 実行情報複写（command/timeout/release_unowned）が policy
+        # 変更で古くなっていたら、記録がある間に保存して退役後の
+        # 判定材料を最新に保つ。保存できなければ物理操作しない。
+        if cfg and any(u.get("targets")
+                       for u in units_applied.values()) \
+                and data["applied"].get(eid) != entry \
+                and not persist():
+            return self._recon_result(
+                eid, "unknown", ops, done, failed, skipped, check,
+                observed_ok, unknown_units, plan_fingerprint,
+                plan_desired, snap, confirmed=False)
 
         # 失効処理: 観測成功 Unit で absent の自己記録を削除する。
         # 保存に失敗したらこの executor の操作を行わない（古い所有
@@ -3016,11 +3054,17 @@ class Daemon:
                             obs["expires_at"] - want["expires_at"]) > 5:
                         # R26: 読み戻した物理期限のずれを修復する。
                         plan.setdefault(("ban", key), []).append(unit)
-                # 外部 BAN は静観する（期限不明でも F36 の割り切り）。
-            for tkey in applied_targets:
-                ttype, _, value = tkey.partition(":")
-                key = (ttype, value)
-                if key not in desired and key in targets:
+                # 未所有 BAN は静観する（期限不明でも F36 の
+                # 割り切り。Applied は生成しない）。
+            for key in targets:
+                if key in desired:
+                    continue
+                tkey = "%s:%s" % key
+                if tkey in applied_targets or release_unowned:
+                    # 自己記録のある BAN は常に対象。未所有 BAN は
+                    # release_unowned=true の executor だけ対象
+                    # （R87）。結果不明で残った BAN とその他の
+                    # 未所有 BAN は区別しない。
                     plan.setdefault(("release", key), []).append(unit)
         ops = sum(len(v) for v in plan.values())
 
@@ -3123,7 +3167,9 @@ class Daemon:
         # confirmed 判定（F29/F34/F36）: CHECK 全体 ok、観測 Unit
         # 1件以上、全 desired が全観測 Unit で有効に present、
         # 自己記録の論理期限が desired と一致、desired 外の自己
-        # 記録が残っていない、操作失敗・保存失敗・陳腐化なし。
+        # 記録が残っていない、release_unowned=true では desired
+        # 外の観測 BAN も残っていない、操作失敗・保存失敗・
+        # 陳腐化なし。
         confirmed = check_ok and not failed and not persist_failed \
             and not halted_midway
         if confirmed:
@@ -3153,6 +3199,11 @@ class Daemon:
                     if (ttype, value) not in desired:
                         confirmed = False
                         break
+        if confirmed and release_unowned:
+            for targets in observed_ok.values():
+                if any(key not in desired for key in targets):
+                    confirmed = False
+                    break
         if confirmed:
             status = "applied"
         elif failed:

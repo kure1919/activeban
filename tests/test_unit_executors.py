@@ -78,7 +78,7 @@ sys.exit(0 if derived == "ok" else 1)
 '''
 
 
-def make_daemon(tmp, executors=None):
+def make_daemon(tmp, executors=None, release_unowned=False):
     activeban.STATE_PATH = os.path.join(tmp, "state.json")
     activeban.LOG_PATH = os.path.join(tmp, "activeban.log")
     activeban.SPOOL_PATH = os.path.join(tmp, "spool.jsonl")
@@ -100,7 +100,8 @@ def make_daemon(tmp, executors=None):
         "detectors": {"qdetect": "test-detector"},
         "trigger_classes": {"behavior": "normal", "manual": "manual"},
         "executors": executors or {
-            "multi": {"enabled": True, "command": shim}},
+            "multi": {"enabled": True, "command": shim,
+                      "release_unowned": release_unowned}},
     }
     return activeban.Daemon(policy), os.path.join(tmp, "fake.json")
 
@@ -110,6 +111,35 @@ def ban(d):
                              "executors": ["multi"]})
     d.reconcile_once()
     return res
+
+
+def seed_unowned(state, mac=MAC, units=("u1", "u2")):
+    json.dump({u: {"mac:" + mac: int(time.time()) + 3600}
+               for u in units}, open(state, "w"))
+
+
+def ban_with_lost_response(d):
+    """BAN は物理的に成功するが daemon には失敗として見える
+    （応答消失）。Applied 記録は作られない。"""
+    d.handle("human", {"cmd": "ban", "mac": MAC, "ttl": 3600,
+                       "executors": ["multi"]})
+    orig = d.runner.operate
+
+    def operate(eid, op, ttype, target, units, **kw):
+        res = orig(eid, op, ttype, target, units, **kw)
+        if op == "ban":
+            return {"status": "failed",
+                    "results": {u: False for u in units},
+                    "error": "response lost (injected)"}
+        return res
+
+    d.runner.operate = operate
+    try:
+        d.reconcile_once()
+    finally:
+        d.runner.operate = orig
+    # 次周期: desired 有・present・未所有 -> 静観で confirmed。
+    return d.reconcile_once()["multi"]
 
 
 # partial success: u2 fails, u1 record kept, retry only repairs u2
@@ -194,6 +224,170 @@ with tempfile.TemporaryDirectory() as tmp:
           not res["confirmed"]
           and "multi" not in d.state.data["applied"])
 
+# R87 release_unowned=false (default): unowned ban is left alone
+# even after a human release / with no desired at all.
+with tempfile.TemporaryDirectory() as tmp:
+    d, state = make_daemon(tmp)  # release_unowned defaults False
+    seed_unowned(state)
+    res = d.reconcile_once()["multi"]
+    check("R87 false: unowned ban untouched, no record generated",
+          json.load(open(state))["u1"] != {}
+          and json.load(open(state))["u2"] != {}
+          and "multi" not in d.state.data["applied"]
+          and res["confirmed"])
+
+# R87 release_unowned=true: pre-existing unowned ban (present before
+# daemon startup) is released; no applied record is generated.
+with tempfile.TemporaryDirectory() as tmp:
+    d, state = make_daemon(tmp, release_unowned=True)
+    seed_unowned(state)
+    res = d.reconcile_once()["multi"]
+    check("R87 true: pre-existing unowned ban released",
+          json.load(open(state)) == {"u1": {}, "u2": {}}
+          and "multi" not in d.state.data["applied"]
+          and res["confirmed"] and res["status"] == "applied")
+
+# R87: desired present + unowned present -> static, never released
+# and never adopted into applied, even with release_unowned=true.
+with tempfile.TemporaryDirectory() as tmp:
+    d, state = make_daemon(tmp, release_unowned=True)
+    seed_unowned(state)
+    ban(d)
+    res = d.reconcile_once()["multi"]
+    check("R87 true: desired unowned ban kept, not adopted",
+          res["confirmed"]
+          and json.load(open(state))["u1"] != {}
+          and "multi" not in d.state.data["applied"])
+
+# R87: ban response lost, then logical TTL expires -> unowned ban
+# is released instead of remaining indefinitely.
+with tempfile.TemporaryDirectory() as tmp:
+    d, state = make_daemon(tmp, release_unowned=True)
+    res = ban_with_lost_response(d)
+    check("R87 lost response: present, unowned, statically confirmed",
+          res["confirmed"]
+          and json.load(open(state))["u1"] != {}
+          and "multi" not in d.state.data["applied"])
+    d.state.data["bans"][MAC]["multi"]["expires_at"] = \
+        int(time.time()) - 1
+    d.tick()
+    res = d.reconcile_once()["multi"]
+    check("R87 lost response + TTL expiry: ban released",
+          json.load(open(state)) == {"u1": {}, "u2": {}}
+          and "multi" not in d.state.data["applied"]
+          and res["confirmed"])
+
+# R87: ban response lost, daemon restarts, human releases -> the
+# unowned ban is released by the restarted daemon.
+with tempfile.TemporaryDirectory() as tmp:
+    d, state = make_daemon(tmp, release_unowned=True)
+    ban_with_lost_response(d)
+    d2, state2 = make_daemon(tmp, release_unowned=True)
+    check("R87 restart: desired kept, still no applied record",
+          MAC in d2.state.data["bans"]
+          and "multi" not in d2.state.data["applied"])
+    d2.handle("human", {"cmd": "release", "mac": MAC})
+    res = d2.reconcile_once()["multi"]
+    check("R87 lost response + restart + human release: released",
+          json.load(open(state2)) == {"u1": {}, "u2": {}}
+          and res["confirmed"])
+
+# R87 false: ban response lost + human release leaves the ban
+# (accepted residual risk, e.g. flint-kick with physical TTL).
+with tempfile.TemporaryDirectory() as tmp:
+    d, state = make_daemon(tmp, release_unowned=False)
+    ban_with_lost_response(d)
+    d.handle("human", {"cmd": "release", "mac": MAC})
+    d.reconcile_once()
+    check("R87 false: lost-response ban remains after human release",
+          json.load(open(state))["u1"] != {})
+
+# R87: CHECK unknown suppresses release on that unit only; the
+# healthy unit still releases (multi-unit partial progress).
+with tempfile.TemporaryDirectory() as tmp:
+    d, state = make_daemon(tmp, release_unowned=True)
+    seed_unowned(state)
+    open(state + ".unknown-u2", "w").close()
+    res = d.reconcile_once()["multi"]
+    check("R87 unknown unit: healthy released, unknown untouched",
+          json.load(open(state))["u1"] == {}
+          and json.load(open(state))["u2"] != {}
+          and not res["confirmed"]
+          and res["unknown_units"] == ["u2"])
+    os.unlink(state + ".unknown-u2")
+    res = d.reconcile_once()["multi"]
+    check("R87 unknown unit recovery: remaining ban released",
+          json.load(open(state)) == {"u1": {}, "u2": {}}
+          and res["confirmed"])
+
+# R87: RELEASE partial failure is retried by the next CHECK cycle;
+# only the failed unit remains and is then released.
+with tempfile.TemporaryDirectory() as tmp:
+    d, state = make_daemon(tmp, release_unowned=True)
+    seed_unowned(state)
+    open(state + ".fail-u2", "w").close()
+    res = d.reconcile_once()["multi"]
+    check("R87 release partial: one unit kept, not confirmed",
+          res["status"] == "partial" and not res["confirmed"]
+          and json.load(open(state))["u1"] == {}
+          and json.load(open(state))["u2"] != {}
+          and "multi" not in d.state.data["applied"])
+    os.unlink(state + ".fail-u2")
+    res = d.reconcile_once()["multi"]
+    check("R87 release retry: converges confirmed",
+          json.load(open(state)) == {"u1": {}, "u2": {}}
+          and res["confirmed"])
+
+# R87: a new ban command arriving just before RELEASE execution
+# (during CHECK) suppresses the release via desired revalidation.
+with tempfile.TemporaryDirectory() as tmp:
+    d, state = make_daemon(tmp, release_unowned=True)
+    seed_unowned(state)
+    orig_check = d.runner.check
+
+    def check_then_ban(eid, **kw):
+        out = orig_check(eid, **kw)
+        d.handle("human", {"cmd": "ban", "mac": MAC, "ttl": 3600,
+                           "executors": ["multi"]})
+        return out
+
+    d.runner.check = check_then_ban
+    try:
+        d.reconcile_once()
+    finally:
+        d.runner.check = orig_check
+    check("R87 new ban before release: release suppressed",
+          json.load(open(state))["u1"] != {}
+          and json.load(open(state))["u2"] != {})
+    res = d.reconcile_once()["multi"]
+    check("R87 new ban before release: desired now static",
+          res["confirmed"]
+          and "multi" not in d.state.data["applied"])
+
+# R87 retired executor: release_unowned copied into the applied
+# entry keeps working after removal from the registry.
+with tempfile.TemporaryDirectory() as tmp:
+    d, state = make_daemon(tmp, release_unowned=True)
+    ban(d)
+    d.reconcile_once()
+    entry = d.state.data["applied"]["multi"]
+    check("R87 applied entry carries release_unowned copy",
+          entry.get("release_unowned") is True)
+    mac2 = "AA:BB:CC:DD:EE:11"
+    cur = json.load(open(state))
+    for u in ("u1", "u2"):
+        cur[u]["mac:" + mac2] = int(time.time()) + 3600
+    json.dump(cur, open(state, "w"))
+    d.handle("human", {"cmd": "release", "mac": MAC})
+    shim = os.path.join(tmp, "exec-multi.sh")
+    d2, state2 = make_daemon(tmp, executors={
+        "other": {"enabled": True, "command": shim}})
+    res = d2.reconcile_once()["multi"]
+    check("R87 retired executor: self + unowned bans released",
+          json.load(open(state2)) == {"u1": {}, "u2": {}}
+          and "multi" not in d2.state.data["applied"]
+          and res["confirmed"])
+
 # policy validation: interface/units/legacy keys and bad timeout
 for bad in ({"interface": "unit"}, {"units": ["u1"]},
             {"timeout_seconds": "60"}, {"timeout_seconds": True},
@@ -221,6 +415,31 @@ reg = activeban.validate_executors({
 check("timeout precedence individual > common",
       reg["x"]["timeout_seconds"] == 30
       and reg["y"]["timeout_seconds"] == 60)
+check("R87 release_unowned defaults to false",
+      reg["x"]["release_unowned"] is False)
+for bad in ("true", 1, 0, None, []):
+    try:
+        activeban.validate_executors({"executors": {
+            "x": {"command": "/bin/true",
+                  "release_unowned": bad}}})
+        rejected = False
+    except ValueError:
+        rejected = True
+    check("R87 release_unowned rejects non-boolean %r" % (bad,),
+          rejected)
+reg = activeban.validate_executors({"executors": {
+    "x": {"command": "/bin/true", "release_unowned": True}}})
+check("R87 release_unowned true accepted",
+      reg["x"]["release_unowned"] is True)
+bad_state = activeban._empty_state()
+bad_state["applied"]["x"] = {"command": "/bin/true", "units": {},
+                             "release_unowned": "yes"}
+try:
+    activeban.validate_state(bad_state)
+    rejected = False
+except ValueError:
+    rejected = True
+check("R87 applied release_unowned copy must be boolean", rejected)
 
 # response validation: malformed operate response is all-false
 with tempfile.TemporaryDirectory() as tmp:

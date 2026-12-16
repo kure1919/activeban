@@ -403,11 +403,13 @@ Executors are registered in `policy.json` (section 7):
 ```json
 {
   "executors": {
-    "pihole":     {"enabled": true,  "command": "/usr/local/sbin/activeban-pihole"},
+    "pihole":     {"enabled": true,  "command": "/usr/local/sbin/activeban-pihole",
+                   "release_unowned": true},
     "nft-wan":    {"enabled": false, "target_type": "ip",
-                   "command": "/usr/local/sbin/activeban-ip"},
+                   "command": "/usr/local/sbin/activeban-ip",
+                   "release_unowned": true},
     "flint-kick": {"enabled": false, "command": "/usr/local/sbin/activeban-flint",
-                   "timeout_seconds": 60}
+                   "timeout_seconds": 60, "release_unowned": false}
   }
 }
 ```
@@ -416,9 +418,23 @@ Executors are registered in `policy.json` (section 7):
 never invokes a shell. The unit composition is **not** in policy:
 the executor is the source of truth for which units it manages, and
 the daemon does not know what a unit is. Shipped unit assignments:
-Pi-hole — one unit per configured server (unit id is the server
-URL); nft-wan — one unit (the gateway); flint-kick — one unit per
-BSS.
+Pi-hole — one unit per configured server (unit id is the stable
+instance name, separated from the URL); nft-wan — one unit (the
+gateway); flint-kick — one unit per BSS.
+
+`release_unowned` (boolean, default `false`) decides whether an
+observed ban with no self-applied record is released when no desired
+ban exists for it. With `true`, such unowned bans are release
+targets — including bans that already existed before daemon startup
+and bans left behind when a ban response was lost. Only set it
+`true` when the executor's `check` reports exclusively an
+enforcement area dedicated to activeban (the shipped setting is
+`true` for Pi-hole and nft-wan, `false` for flint-kick). Joint
+management of one enforcement area by multiple controllers is not
+supported. With `false`, an unowned ban is left alone; if the
+executor has no physical TTL, a ban whose result was unknown can
+then remain indefinitely. Observing an unowned ban never creates an
+applied record, and no history of unknown results is kept.
 
 ### Invocation
 
@@ -538,7 +554,7 @@ executes it. Because `PIHOLE_PASSWORD` is a credential, keep
 | `default_ttl_seconds` | Ban lifetime when an event/manual ban does not supply one. |
 | `min_ttl_seconds`, `max_ttl_seconds` | Clamp applied to every supplied TTL (defaults 60 and 604800). A detector cannot create a near-zero or effectively permanent ban. |
 | `flap_threshold` | Number of releases after which a device is held for human judgement. |
-| `executors` | Executor registry: per executor `enabled`, `command` (absolute path), `target_type`, `target_all`, `include`, `exclude`, `timeout_seconds`. Unit composition is not configured here; the executor owns it (section 4/7). Old `ban_cmd` / `release_cmd` keys are rejected. |
+| `executors` | Executor registry: per executor `enabled`, `command` (absolute path), `target_type`, `target_all`, `include`, `exclude`, `timeout_seconds`, `release_unowned` (boolean, default `false`; see section 4). Unit composition is not configured here; the executor owns it (section 4/7). Old `ban_cmd` / `release_cmd` keys are rejected. |
 | `role_users` | Map of local usernames to `machine` or `llm`. Root is always `human`. |
 | `detectors` | Map of local usernames to detector IDs, e.g. `{"qdetect": "drift2alert"}`. The daemon stamps each report with the detector ID of the authenticated UID (`SO_PEERCRED`); a `detector_id` field in the report body is ignored. Registration alone grants no role — `machine` still comes only from `role_users`. Different detectors that need different judgement rules need different UIDs. An unregistered machine can still ban, but LLM auto-release is held. |
 | `reconcile_interval_seconds` | Period of the Reconcile thread's overall reconciliation (default 60). Command saves also wake it early; the period is not replaced by the wake. |
@@ -797,11 +813,14 @@ test-class releases and TTL expiry do not increment the count (R40).
 {
   "executors": {
     "pihole":     {"enabled": true,
-                   "command": "/usr/local/sbin/activeban-pihole"},
+                   "command": "/usr/local/sbin/activeban-pihole",
+                   "release_unowned": true},
     "nft-wan":    {"enabled": true, "target_type": "ip",
-                   "command": "/usr/local/sbin/activeban-ip"},
+                   "command": "/usr/local/sbin/activeban-ip",
+                   "release_unowned": true},
     "flint-kick": {"enabled": false,
-                   "command": "/usr/local/sbin/activeban-flint"}
+                   "command": "/usr/local/sbin/activeban-flint",
+                   "release_unowned": false}
   },
   "collector": {
     "neigh_path": "/var/lib/activeban/router_neigh.txt",
@@ -816,9 +835,10 @@ test-class releases and TTL expiry do not increment the count (R40).
 Per executor: `enabled`, `command` (absolute path), `target_type`,
 `target_all` (default **true** — an omitted value allows every
 device, so a configuration mistake acts loudly rather than silently
-doing nothing), `include`, `exclude` (exclude always wins), and
-`timeout_seconds`. There is no interface-selection key and no unit
-list in policy.
+doing nothing), `include`, `exclude` (exclude always wins),
+`timeout_seconds`, and `release_unowned` (boolean, default
+**false**; section 4). There is no interface-selection key and no
+unit list in policy.
 `do_not_block` wins over every executor. Invalid registry entries
 are rejected whole; there is no partial adoption or fallback.
 Disabling an executor, excluding a device, or adding it to
@@ -876,10 +896,13 @@ by reconcile, never rolled back. Shipped executors:
   is done.
 
 Applied records are per unit and carry a copy of the executor's
-`command` and `timeout_seconds`, so a retired executor (removed from
-the registry) keeps being observed and released through its copied
-command until its records are gone. `not_applicable` (rc 3) is a
-whole-command result and is never persisted.
+`command`, `timeout_seconds`, and `release_unowned`, so a retired
+executor (removed from the registry) keeps being observed and
+released through its copied command — including unowned bans when
+the copied `release_unowned` is `true` — until its records are
+gone. No separate persistent area is kept for retired executors.
+`not_applicable` (rc 3) is a whole-command result and is never
+persisted.
 
 ### Provisional IP bans and the collector
 

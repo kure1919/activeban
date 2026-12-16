@@ -31,8 +31,12 @@ to be automatic, which means the safety engineering has to live in the
    Wi-Fi BSS. The unit composition is the executor's own knowledge; the
    daemon tracks desired/observed/applied state per unit without knowing
    what a unit is, and units succeed or fail independently (partial success
-   is kept, never rolled back). There is no legacy command-pair interface
-   and no compatibility layer for old daemon/policy/state versions.
+   is kept, never rolled back). Whether an observed ban with no
+   self-applied record is released once undesired is a per-executor
+   boolean (`release_unowned`, default false); the daemon does not
+   know or care whether the executor has a physical TTL. There is no
+   legacy command-pair interface and no compatibility layer for old
+   daemon/policy/state versions.
 4. **LLM verification**: a separate process running as its own user. After
    each machine ban it reviews the evidence and either releases the ban
    (false positive) or keeps it with a stated reason. Both outcomes are

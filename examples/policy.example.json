@@ -23,16 +23,19 @@
  "executors": {
   "pihole": {
    "enabled": true,
-   "command": "/usr/local/sbin/activeban-pihole"
+   "command": "/usr/local/sbin/activeban-pihole",
+   "release_unowned": true
   },
   "nft-wan": {
    "enabled": false,
    "command": "/usr/local/sbin/activeban-ip",
-   "target_type": "ip"
+   "target_type": "ip",
+   "release_unowned": true
   },
   "flint-kick": {
    "enabled": false,
-   "command": "/usr/local/sbin/activeban-flint"
+   "command": "/usr/local/sbin/activeban-flint",
+   "release_unowned": false
   }
  },
  "collector": {
