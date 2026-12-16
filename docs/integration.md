@@ -425,7 +425,10 @@ BSS.
 The daemon runs the command as its own service user (`quarantine` in
 the included systemd unit), captures stdout and stderr, and applies
 the executor's timeout (`timeout_seconds`, per-executor over common
-over the 20-second default).
+over the 30-second default). The default exceeds the shipped
+executors' internal budgets (Pi-hole 24 s, nft-wan SSH 25 s) so
+partial-success results are reported instead of being cut off by
+the daemon (R91); a shorter configured timeout loses that.
 
 ```text
 <command> check
@@ -518,7 +521,7 @@ executes it. Because `PIHOLE_PASSWORD` is a credential, keep
 
 | Executor | Units | Behaviour | TTL / persistence notes |
 |---|---|---|---|
-| `fw.d/activeban-pihole` | one per configured Pi-hole server (unit id = server URL) | Assigns the client, keyed by MAC, exclusively to a dedicated group whose only list entry is a deny-all regex (`.*`); release removes the assignment (deleting the client entry when the ban group was its only group). Success is judged by re-reading the client entry on that server. A one-sided success is kept as that unit's applied record and the other unit is repaired by reconcile — there is no cross-unit rollback. | The group and regex entry persist on each Pi-hole; membership is daemon-driven via release/TTL. DNS-layer only: it stops name resolution for devices that use Pi-hole, not direct-IP traffic or DNS-over-HTTPS to an outside resolver. The executor owns the Pi-hole client entry of any MAC it bans. |
+| `fw.d/activeban-pihole` | one per configured Pi-hole server (unit id = stable instance name from `PIHOLE_INSTANCES`, separated from the URL) | Assigns the client, keyed by MAC, exclusively to a dedicated group whose only list entry is a deny-all regex (`.*`); release removes the assignment (deleting the client entry when the ban group was its only group). Success is judged by re-reading the client entry and verifying the blocking mechanism (ban group enabled, deny-all regex present/enabled/assigned to exactly that group) on that server; `check` reports `effective: false` when the mechanism is broken so reconcile re-bans to repair it. A one-sided success is kept as that unit's applied record and the other unit is repaired by reconcile — there is no cross-unit rollback. | The group and regex entry persist on each Pi-hole; membership is daemon-driven via release/TTL. DNS-layer only: it stops name resolution for devices that use Pi-hole, not direct-IP traffic or DNS-over-HTTPS to an outside resolver. The executor owns the Pi-hole client entry of any MAC it bans. |
 | `fw.d/activeban-ip` (nft-wan) | one (the gateway) | nft forward drop on the gateway via an SSH forced command, with CIDR/protected-IP guards. | Passes TTL to nft as an element timeout (daemon TTL + grace) as well. **Not yet verified on real hardware**; bench it (offload, fw4 priority, NAT matching) and use `ACTIVEBAN_DRY_RUN=1` first. See the script header. |
 | flint-kick | one per BSS | hostapd deny + deauthenticate. | Registered `enabled: false` until the bench work (including physical-TTL verification) is done. |
 
@@ -848,7 +851,10 @@ empty or as success; partial success is kept per unit and repaired
 by reconcile, never rolled back. Shipped executors:
 
 - `fw.d/activeban-pihole` — one unit per configured Pi-hole server
-  (unit id is the server URL). `check` reads back the managed set
+  (unit id is the stable name in `PIHOLE_INSTANCES=name=url` pairs
+  in fw-target.conf, separated from the URL so an address change
+  keeps the identity; the old `PIHOLE_URLS` form is rejected).
+  `check` reads back the managed set
   from every server and reports it per unit; a target present on
   only some servers is simply present on those units, and reconcile
   re-bans the units where a desired target is absent and releases

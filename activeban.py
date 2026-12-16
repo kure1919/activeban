@@ -360,14 +360,17 @@ def validate_executors(policy):
     不正な設定の部分採用や暗黙の全許可へのフォールバックはしない
     （D10）。ただし target_all の既定は暗黙の全許可（true）である
     （2026-12-09 本人判断: 設定ミスで過激に動いて気づいてもらう）。
-    executors は必須。timeout は個別＞共通＞20秒、上限なし。
+    executors は必須。timeout は個別＞共通＞30秒、上限なし。既定30秒は同梱 executor
+    の内部時間予算（Pi-hole 24秒、nft-wan SSH 25秒）より長く、
+    部分成功の結果が daemon の打ち切りで失われないための値
+    （R91）。個別・共通で短く設定するとその保証は無くなる。
     """
     for key in ("ban_cmd", "release_cmd", "legacy_executor"):
         if key in policy:
             raise ValueError("policy key %s is no longer supported"
                              % key)
     common_timeout = _valid_timeout(
-        policy.get("executor_timeout_seconds", 20),
+        policy.get("executor_timeout_seconds", 30),
         "executor_timeout_seconds")
     raw = policy.get("executors")
     if not isinstance(raw, dict) or not raw:
@@ -440,7 +443,7 @@ class ExecutorRunner:
         self.registry = registry
         self.timeout = max(
             (c["timeout_seconds"] for c in registry.values()),
-            default=20.0)
+            default=30.0)
 
     def _timeout_for(self, executor_id, timeout, command_override):
         if timeout is not None:
@@ -853,6 +856,10 @@ class Collector:
 
 SCHEMA_VERSION = 3
 
+# _pending_applied に「保持なし」と「保持した結果が None（全解除）」
+# を区別するための番兵。
+_PENDING_MISSING = object()
+
 
 class CommitUnknownError(OSError):
     """rename 後の fsync 失敗等、永続化結果が不明な状態（R11）。
@@ -1033,6 +1040,12 @@ class Daemon:
         self.ident_interval = max(1.0, float(
             policy.get("ident_interval_seconds", 300)))
         self._halted = False  # 永続化結果不明で執行停止中（R11）
+        # F38/R88: 確認済み物理結果（Applied）の保存に失敗したら
+        # その結果をメモリに保持し、次周期は CHECK・新規操作より
+        # 先に保存を再試行する。古い Applied を読み直して外部 BAN
+        # を自己 BAN と誤認・誤解除しないため。新規の永続状態は
+        # 作らない（保存前に異常終了した場合は残余リスク）。
+        self._pending_applied = {}  # executor -> entry | None
         # 三責務分離（R29）: IPC / Tick / Reconcile。物理執行は
         # Reconcile スレッドのみ。命令保存成功後に Event で起こすが、
         # 周期的な全体照合は置き換えない。
@@ -2715,19 +2728,31 @@ class Daemon:
         古い状態全体を書き戻さない（並行する命令更新を消さない）。
         R33: 進行中 I/O の完了結果は applied キャッシュにだけ反映し、
         命令へ逆流させない。結果不明なら再読込で確定した命令の上に
-        マージし、確認できなければ保存しない。"""
+        マージし、確認できなければ保存しない。
+        F38/R88: 保存できなかった確認済み結果は _pending_applied
+        に保持する（成功したら消す）。呼び出し側が次周期の冒頭で
+        再試行し、それまで新規の物理操作を行わない。"""
         with self.state.lock:
             if not self._ensure_state_confirmed():
+                self._pending_applied[executor_id] = \
+                    copy.deepcopy(entry)
                 return False
             candidate = self._candidate()
             if candidate["applied"].get(executor_id) == entry:
+                self._pending_applied.pop(executor_id, None)
                 return True
             if entry is None:
                 candidate["applied"].pop(executor_id, None)
             else:
                 candidate["applied"][executor_id] = \
                     copy.deepcopy(entry)
-            return self._commit(candidate, wake=False)
+            ok = self._commit(candidate, wake=False)
+            if ok:
+                self._pending_applied.pop(executor_id, None)
+            else:
+                self._pending_applied[executor_id] = \
+                    copy.deepcopy(entry)
+            return ok
 
     @staticmethod
     def _command_fingerprint(data, executor_id):
@@ -2888,9 +2913,30 @@ class Daemon:
 
     def _reconcile_executor_locked(self, eid, data, snap):
         cfg = self.registry.get(eid)
-        entry = copy.deepcopy(data["applied"].get(eid) or
-                              {"command": (cfg or {}).get("command"),
-                               "units": {}})
+        # F38/R88: 前周期に保存できなかった確認済み結果があれば、
+        # CHECK・計画より先に保存を再試行する。成功するまでこの
+        # executor の新規物理操作は行わない（古い Applied のまま
+        # 外部 BAN を誤解除しない）。計画の Applied は保持した
+        # 確認済み結果を正とし、state の古い記録へ戻らない。
+        pending = self._pending_applied.get(eid, _PENDING_MISSING)
+        if pending is not _PENDING_MISSING:
+            if not self._persist_applied(
+                    eid, copy.deepcopy(pending)):
+                desired = self._desired_targets(data, eid, snap)
+                return self._recon_result(
+                    eid, "unknown", 0, 0, 0, 0,
+                    {"status": "unknown"}, {},
+                    sorted((pending or {}).get("units", {})),
+                    self._command_fingerprint(data, eid),
+                    {k: v["expires_at"]
+                     for k, v in desired.items()},
+                    snap, confirmed=False)
+            entry = copy.deepcopy(pending) or {
+                "command": (cfg or {}).get("command"), "units": {}}
+        else:
+            entry = copy.deepcopy(data["applied"].get(eid) or
+                                  {"command": (cfg or {}).get("command"),
+                                   "units": {}})
         if cfg and cfg.get("command"):
             entry["command"] = cfg["command"]
         if cfg:
@@ -3068,9 +3114,10 @@ class Daemon:
                             unit=unit, target=tkey,
                             error=res.get("error"))
                 if changed:
-                    # F38: 確認済み RELEASE 結果を捨てない。保存
-                    # 失敗時は persist_failed で後続操作を止め、
-                    # 次周期 CHECK の absent 観測で収束させる。
+                    # F38/R88: 確認済み RELEASE 結果を捨てない。
+                    # 保存失敗時は _pending_applied に保持され、
+                    # 後続操作を止め、次周期冒頭で保存を再試行
+                    # する（古い Applied で外部 BAN を誤解除しない）。
                     persist()
 
         # confirmed 判定（F29/F34/F36）: CHECK 全体 ok、観測 Unit

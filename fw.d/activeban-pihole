@@ -2,8 +2,11 @@
 # activeban executor: Pi-hole v6 DNS ban (Unit interface).
 #
 # Each configured Pi-hole instance is one independent Unit; the unit
-# id is the instance's PIHOLE_URLS entry itself (stable and unique --
-# a duplicated URL is a configuration error). Units are operated and
+# id is the stable instance name from PIHOLE_INSTANCES, separated
+# from its URL (R92), so changing an instance's IP/port does not
+# change its identity and a different server at an old address does
+# not inherit the old unit's records. Duplicate names or URLs are
+# configuration errors. Units are operated and
 # reported independently: partial success is never hidden and there
 # is NO cross-instance rollback. If one instance bans and another
 # fails, the successful unit reports success and the failed one does
@@ -12,22 +15,22 @@
 # Contract (last stdout line is machine-readable JSON):
 #   activeban-pihole check
 #     -> {"status": "ok"|"unknown", "op": "check",
-#         "units": [{"unit": <url>, "success": true,
+#         "units": [{"unit": <name>, "success": true,
 #                    "targets": [{"type": "mac"|"ip", "value": ...,
 #                                 "effective": bool}, ...],
 #                    "other_targets": [...]},
-#                   {"unit": <url>, "success": false,
+#                   {"unit": <name>, "success": false,
 #                    "error": ...}]}
 #        exit 0 = every unit read, 4 = unknown (some unit unreadable,
 #        no units configured, or configuration unreadable). A unit
 #        that could be read still reports its targets even when
 #        another unit is unknown. Zero configured units is a
 #        configuration error (unknown), never a healthy empty set.
-#   activeban-pihole ban mac|ip <target> <ttl> --units '["<url>",...]'
-#   activeban-pihole release mac|ip <target> --units '["<url>",...]'
+#   activeban-pihole ban mac|ip <target> <ttl> --units '["<name>",...]'
+#   activeban-pihole release mac|ip <target> --units '["<name>",...]'
 #     -> {"status": "ok"|"partial"|"failed"|"not_applicable",
 #         "op": ..., "target_type": ..., "target": ...,
-#         "results": [{"unit": <url>, "success": bool}, ...]}
+#         "results": [{"unit": <name>, "success": bool}, ...]}
 #        exit 0 = all requested units succeeded, 1 = partial/failed,
 #        3 = not applicable (ban ip without PIHOLE_IP_TARGETS; no
 #        "results" then). An unknown unit id fails only that unit;
@@ -37,9 +40,13 @@
 #
 # check targets are the clients in the ban group on that instance.
 # "effective" is true only when the client is exclusively in the ban
-# group; a client also in another group is reported with
-# effective:false (allow entries there can defeat the deny-all), so
-# the daemon can re-ban to repair or release it. Clients keyed by
+# group AND the blocking mechanism itself is in effect (R90): the
+# ban group is enabled and the deny-all regex entry exists, is
+# enabled, and is assigned to exactly the ban group. A client also
+# in another group, or a disabled/missing group or regex, is
+# reported with effective:false, so the daemon re-bans to repair
+# (ban re-ensures group and regex) instead of treating a
+# membership-only state as a working block. Clients keyed by
 # neither MAC nor IP (hostname/subnet entries placed by hand) are not
 # targets; they are reported per unit under "other_targets" as a
 # diagnostic. Clients outside the ban group are unmanaged and never
@@ -79,12 +86,15 @@
 # Configuration lives in /etc/activeban/fw-target.conf (override the
 # path with ACTIVEBAN_TARGET_CONF), as PIHOLE_* keys. This script
 # PARSES the file for those keys only; it never executes it:
-#   PIHOLE_URLS      space-separated base URLs of every Pi-hole
-#                    instance, e.g.
-#                    "https://192.168.50.6:8443 https://192.168.50.5:8443"
-#                    Each URL is one unit id; duplicates (including
-#                    trailing-slash variants of the same URL) are a
-#                    configuration error.
+#   PIHOLE_INSTANCES space-separated name=base-URL pairs for every
+#                    Pi-hole instance, e.g.
+#                    "asteria=https://192.168.50.6:8443 leto=https://192.168.50.5:8443"
+#                    The name is the stable unit id (letters, digits,
+#                    "_", ".", "-"); keep it when the URL changes,
+#                    and use a new name for a different server.
+#                    Duplicate names or URLs (including trailing-
+#                    slash variants) are configuration errors.
+#                    The old PIHOLE_URLS form is not accepted.
 #   PIHOLE_PASSWORD  the Pi-hole API password used on all instances:
 #                    an application password (Settings > API) is the
 #                    right credential; the web password also works.
@@ -135,9 +145,12 @@
 #   cannot key by MAC (e.g. a router itself, one hop further away);
 #   the shared-source warning under PIHOLE_IP_TARGETS above is the
 #   precondition, not a formality.
-# - A global deadline keeps the whole run inside the daemon's
-#   command timeout even when an instance is unreachable; a unit
-#   that cannot be reached within it simply reports success:false.
+# - A global deadline (24s) bounds the whole run even when an
+#   instance is unreachable; a unit that cannot be reached within
+#   it simply reports success:false, and the results collected so
+#   far are still reported. The daemon's default executor timeout
+#   (30s) is longer than this budget (R91); configuring a shorter
+#   daemon timeout can lose partial-success results.
 import ipaddress
 import json
 import os
@@ -157,6 +170,7 @@ REQUEST_TIMEOUT = 3.0
 START = time.monotonic()
 
 MAC_RE = re.compile(r"^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}$")
+UNIT_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 CONF_KEY_RE = re.compile(r"^(PIHOLE_[A-Z_]+)\s*=\s*(.*)$")
 
 
@@ -165,9 +179,9 @@ def err(msg):
 
 
 class PiholeError(Exception):
-    def __init__(self, msg, urls=None):
+    def __init__(self, msg, units=None):
         super().__init__(msg)
-        self.urls = list(urls) if urls else []
+        self.units = list(units) if units else []
 
 
 def load_config(path):
@@ -312,11 +326,17 @@ class Pihole:
                 raise PiholeError("group %r not present after creation"
                                   % name)
         for group in self._groups():
-            if group.get("id") == gid and not group.get("enabled", True):
+            if group.get("id") == gid and group.get("enabled") is not True:
                 self._request("PUT", "/api/groups/" + quote(name, safe=""),
                               {"comment": group.get("comment") or "",
                                "enabled": True})
-        return gid
+        for group in self._groups():
+            if group.get("id") == gid:
+                if group.get("enabled") is not True:
+                    raise PiholeError(
+                        "group %r not enabled after update" % name)
+                return gid
+        raise PiholeError("group %r not present after update" % name)
 
     # -- deny-all entry ----------------------------------------------
     def _deny_regex_entries(self):
@@ -327,7 +347,7 @@ class Pihole:
         for entry in self._deny_regex_entries():
             if entry.get("domain") == DENY_REGEX:
                 if list(entry.get("groups") or []) == [gid] \
-                        and entry.get("enabled", True):
+                        and entry.get("enabled") is True:
                     return
                 err("note: reassigning existing %r deny regex to group %d"
                     % (DENY_REGEX, gid))
@@ -344,7 +364,7 @@ class Pihole:
         for entry in self._deny_regex_entries():
             if entry.get("domain") == DENY_REGEX:
                 if list(entry.get("groups") or []) == [gid] \
-                        and entry.get("enabled", True):
+                        and entry.get("enabled") is True:
                     return
                 break
         raise PiholeError("deny-all regex not in effect after update")
@@ -361,21 +381,40 @@ class Pihole:
                 return entry
         return None
 
+    def mechanism_ok(self, gid):
+        """R90: is the blocking mechanism itself in effect? The ban
+        group must be enabled and the deny-all regex entry must
+        exist, be enabled, and be assigned to exactly that group.
+        Membership alone is not a working block."""
+        group_ok = any(group.get("id") == gid
+                       and group.get("enabled") is True
+                       for group in self._groups())
+        if not group_ok:
+            return False
+        return any(entry.get("domain") == DENY_REGEX
+                   and list(entry.get("groups") or []) == [gid]
+                   and entry.get("enabled") is True
+                   for entry in self._deny_regex_entries())
+
     def managed_clients(self, group_name):
-        """(group id or None, [(type, value, exclusive), ...]) for
-        clients in the ban group. A missing group is zero managed
-        targets, not an error. Unmanaged clients (not in the ban
-        group) are never returned."""
+        """(group id or None, [(type, value, effective), ...]) for
+        clients in the ban group. Effective requires exclusive
+        membership and a working mechanism (R90). A missing group
+        is zero managed targets, not an error (a later ban creates
+        it). Unmanaged clients (not in the ban group) are never
+        returned."""
         gid = self.find_group(group_name)
         if gid is None:
             return None, []
+        mechanism = self.mechanism_ok(gid)
         managed = []
         for entry in self._clients():
             groups = list(entry.get("groups") or [])
             if gid not in groups:
                 continue
             ctype, value = classify_client(entry.get("client"))
-            managed.append((ctype, value, groups == [gid]))
+            managed.append((ctype, value,
+                            mechanism and groups == [gid]))
         return gid, managed
 
     def _put_client(self, stored_client, comment, groups):
@@ -401,6 +440,10 @@ class Pihole:
             raise PiholeError(
                 "post-state check failed: client not exclusively "
                 "in ban group")
+        if not self.mechanism_ok(gid):
+            raise PiholeError(
+                "post-state check failed: ban group/deny-all "
+                "regex not in effect")
 
     def apply_release(self, client, group_name):
         gid = self.find_group(group_name)
@@ -451,32 +494,44 @@ def run_check_on(url, password, cacert, group_name):
 
 
 def load_settings(conf_path):
-    """(urls, password, group_name, cacert, conf) or PiholeError.
-
-    Zero units and duplicate unit ids are configuration errors, not
-    a healthy empty configuration. The error carries the configured
-    unit ids when they could be read, so check can name the units it
-    could not serve."""
+    """(instances, password, group_name, cacert, conf) or
+    PiholeError. instances is an ordered {unit name: base URL}
+    dict; the name is the stable unit id, separated from the URL
+    (R92). Zero units, duplicate names/URLs, and malformed pairs
+    are configuration errors, not a healthy empty configuration.
+    The error carries the configured unit names when they could be
+    read, so check can name the units it could not serve."""
     conf = load_config(conf_path)
-    urls = (conf.get("PIHOLE_URLS") or "").split()
-    if not urls:
-        raise PiholeError("PIHOLE_URLS missing or empty in %s"
-                          % conf_path)
-    seen = {}
-    for url in urls:
-        seen.setdefault(url.rstrip("/"), url)
-    if len(seen) != len(urls):
-        raise PiholeError("duplicate PIHOLE_URLS entry in %s"
-                          % conf_path, urls=list(seen.values()))
-    for url in urls:
-        if not (url.startswith("http://")
-                or url.startswith("https://")):
-            raise PiholeError("bad PIHOLE_URLS entry in %s"
-                              % conf_path, urls=urls)
+    pairs = (conf.get("PIHOLE_INSTANCES") or "").split()
+    if not pairs:
+        hint = ("; rename PIHOLE_URLS to PIHOLE_INSTANCES with "
+                "name=url pairs" if conf.get("PIHOLE_URLS") else "")
+        raise PiholeError("PIHOLE_INSTANCES missing or empty in %s%s"
+                          % (conf_path, hint))
+    instances = {}
+    seen_urls = {}
+    for pair in pairs:
+        name, sep, url = pair.partition("=")
+        if not sep or not UNIT_NAME_RE.match(name) \
+                or not (url.startswith("http://")
+                        or url.startswith("https://")):
+            raise PiholeError(
+                "bad PIHOLE_INSTANCES entry %r in %s (want "
+                "name=http(s)://...)" % (pair, conf_path),
+                units=list(instances))
+        if name in instances:
+            raise PiholeError("duplicate PIHOLE_INSTANCES name %r "
+                              "in %s" % (name, conf_path),
+                              units=list(instances))
+        if url.rstrip("/") in seen_urls:
+            raise PiholeError("duplicate PIHOLE_INSTANCES url in %s"
+                              % conf_path, units=list(instances))
+        instances[name] = url
+        seen_urls[url.rstrip("/")] = name
     if "PIHOLE_PASSWORD" not in conf:
         raise PiholeError("PIHOLE_PASSWORD missing in %s" % conf_path,
-                          urls=urls)
-    return (urls, conf["PIHOLE_PASSWORD"],
+                          units=list(instances))
+    return (instances, conf["PIHOLE_PASSWORD"],
             conf.get("PIHOLE_GROUP") or DEFAULT_GROUP,
             conf.get("PIHOLE_CACERT") or None, conf)
 
@@ -492,39 +547,39 @@ def do_check(conf_path):
     """Observe every unit independently (see header). A readable
     unit reports its targets even when another unit is unknown."""
     try:
-        urls, password, group_name, cacert, _conf = \
+        instances, password, group_name, cacert, _conf = \
             load_settings(conf_path)
     except PiholeError as exc:
         # Cannot even attempt the read (or zero/duplicate units):
         # unknown, never a healthy empty set.
         return emit("unknown", 4, op="check",
                     units=[{"unit": u, "success": False}
-                           for u in exc.urls],
+                           for u in exc.units],
                     error=str(exc))
     units = []
     all_ok = True
-    for url in urls:
+    for name, url in instances.items():
         try:
             _gid, managed = run_check_on(url, password, cacert,
                                          group_name)
         except Exception as exc:
             all_ok = False
-            err("check failed on %s: %s" % (url, exc))
-            units.append({"unit": url, "success": False,
+            err("check failed on %s: %s" % (name, exc))
+            units.append({"unit": name, "success": False,
                           "error": str(exc)[:200]})
             continue
         # Duplicate entries for one key: effective only if every
-        # entry for it is exclusively in the ban group.
+        # entry for it is effective (exclusive + mechanism, R90).
         observed = {}
-        for ctype, value, exclusive in managed:
+        for ctype, value, effective in managed:
             key = (ctype, value)
-            observed[key] = observed.get(key, True) and exclusive
+            observed[key] = observed.get(key, True) and effective
         targets, other = [], []
         for (ctype, value) in sorted(observed):
             rec = {"type": ctype, "value": value,
                    "effective": observed[(ctype, value)]}
             (targets if ctype in ("mac", "ip") else other).append(rec)
-        units.append({"unit": url, "success": True,
+        units.append({"unit": name, "success": True,
                       "targets": targets, "other_targets": other})
     if all_ok:
         return emit("ok", 0, op="check", units=units)
@@ -609,7 +664,7 @@ def main(argv):
         return bad(str(exc))
 
     try:
-        urls, password, group_name, cacert, conf = \
+        instances, password, group_name, cacert, conf = \
             load_settings(conf_path)
     except PiholeError as exc:
         err(str(exc))
@@ -635,13 +690,14 @@ def main(argv):
     # unknown unit id) never rolls back or blocks the others.
     results = []
     for unit in units:
-        if unit not in urls:
+        if unit not in instances:
             err("%s: unknown unit %s" % (op, unit))
             results.append({"unit": unit, "success": False,
                             "error": "unknown unit"})
             continue
         try:
-            run_on(unit, password, cacert, target, group_name, op)
+            run_on(instances[unit], password, cacert, target,
+                   group_name, op)
         except Exception as exc:
             err("%s failed on %s: %s" % (op, unit, exc))
             results.append({"unit": unit, "success": False,

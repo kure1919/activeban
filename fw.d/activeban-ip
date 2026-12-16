@@ -1031,13 +1031,22 @@ def ssh_main(argv, parsed, run=subprocess.run):
     if r.stderr:
         sys.stderr.write(r.stderr)
     code = _remote_verdict(parsed, r.stdout)
-    if code is not None:
+    # R89: a well-formed JSON verdict is not proof of normal
+    # termination. The SSH exit code must agree with the verdict
+    # reconstructed from the JSON (ok=0, partial/failed=1,
+    # unknown=4); e.g. ssh rc=255 with an "ok" payload is a
+    # transport failure, never a success.
+    if code is not None and r.returncode == code:
         return code
     # No usable verdict came back: keep whatever the gateway/ssh
     # printed as diagnostics, then put our own Unit IF verdict on
     # the last stdout line.
     if r.stdout and not r.stdout.endswith("\n"):
         sys.stdout.write("\n")
+    if code is not None:
+        return _transport_failure(
+            parsed, "ssh rc=%d disagrees with gateway verdict "
+            "rc=%d" % (r.returncode, code))
     return _transport_failure(
         parsed, "no Unit IF verdict from gateway (ssh rc=%d)"
         % r.returncode)

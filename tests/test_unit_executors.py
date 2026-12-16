@@ -238,6 +238,71 @@ with tempfile.TemporaryDirectory() as tmp:
           and res["results"] == {"u1": False})
     d.runner._run_raw = orig
 
+# R88/F38: confirmed RELEASE result survives a save failure; an
+# external ban appearing afterwards must not be misreleased.
+with tempfile.TemporaryDirectory() as tmp:
+    d, state = make_daemon(tmp)
+    ban(d)
+    d.reconcile_once()
+    d.handle("human", {"cmd": "release", "mac": MAC})
+    orig_save = activeban.State.save_data
+
+    def failing_save(data):
+        raise OSError("injected save failure")
+
+    activeban.State.save_data = staticmethod(failing_save)
+    try:
+        res = d.reconcile_once()["multi"]
+        check("R88 release save failure: not confirmed, pending kept",
+              not res["confirmed"]
+              and "multi" in d._pending_applied
+              and d._pending_applied["multi"] is None
+              and json.load(open(state)) == {"u1": {}, "u2": {}})
+        # External system bans the same target after our release.
+        ext = int(time.time()) + 3600
+        json.dump({"u1": {"mac:" + MAC: ext},
+                   "u2": {"mac:" + MAC: ext}}, open(state, "w"))
+        res = d.reconcile_once()["multi"]
+        check("R88 save still failing: external ban not released",
+              not res["confirmed"]
+              and json.load(open(state))["u1"] != {}
+              and json.load(open(state))["u2"] != {})
+    finally:
+        activeban.State.save_data = orig_save
+    res = d.reconcile_once()["multi"]
+    check("R88 recovery: pending persisted first, external kept",
+          res["confirmed"] and "multi" not in d._pending_applied
+          and "multi" not in d.state.data["applied"]
+          and json.load(open(state))["u1"] != {})
+
+# R88/F38 symmetric: confirmed BAN result survives a save failure.
+with tempfile.TemporaryDirectory() as tmp:
+    d, state = make_daemon(tmp)
+    d.handle("human", {"cmd": "ban", "mac": MAC, "ttl": 3600,
+                       "executors": ["multi"]})
+    orig_save = activeban.State.save_data
+    activeban.State.save_data = staticmethod(
+        lambda data: (_ for _ in ()).throw(
+            OSError("injected save failure")))
+    try:
+        res = d.reconcile_once()["multi"]
+        check("R88 ban save failure: pending kept, not confirmed",
+              not res["confirmed"]
+              and d._pending_applied.get("multi") is not None
+              and "multi" not in d.state.data["applied"])
+    finally:
+        activeban.State.save_data = orig_save
+    res = d.reconcile_once()["multi"]
+    check("R88 ban recovery: record persisted, confirmed",
+          res["confirmed"] and "multi" not in d._pending_applied
+          and "u1" in d.state.data["applied"]["multi"]["units"])
+
+# default timeout exceeds bundled executor budgets (R91)
+reg = activeban.validate_executors({"executors": {
+    "x": {"command": "/bin/true"}}})
+check("R91 default timeout 30s > pihole 24 / nft-wan 25 budgets",
+      reg["x"]["timeout_seconds"] == 30.0)
+
 # parallelism: slow executor does not block another
 with tempfile.TemporaryDirectory() as tmp:
     d, state = make_daemon(tmp, executors={

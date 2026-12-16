@@ -818,6 +818,33 @@ class TestSshMode(IpExecutorTest):
                              [{"unit": "gateway", "success": False}],
                              stdout)
 
+    def test_ssh_rc_must_agree_with_json_verdict(self):
+        # R89: ok JSON with a non-zero ssh rc is not a success.
+        argv = ["ban", "ip", "192.168.20.50", "3600", "--units",
+                '["gateway"]']
+        verdict = {"status": "ok", "op": "ban", "target_type": "ip",
+                   "target": "192.168.20.50",
+                   "results": [{"unit": "gateway", "success": True}]}
+        for rc in (255, 1):
+            code, payload = self.run_ssh(
+                argv, self.fake_run(rc, json.dumps(verdict) + "\n"))
+            self.assertEqual(code, 1, rc)
+            self.assertEqual(payload["status"], "failed", rc)
+            self.assertEqual(payload["results"],
+                             [{"unit": "gateway", "success": False}],
+                             rc)
+        check_verdict = {"status": "ok", "op": "check", "units": [
+            {"unit": "gateway", "success": True, "targets": []}]}
+        code, payload = self.run_ssh(
+            ["check"],
+            self.fake_run(255, json.dumps(check_verdict) + "\n"))
+        self.assertEqual(code, 4)
+        self.assertEqual(payload["status"], "unknown")
+        # Matching rc still passes through.
+        code, payload = self.run_ssh(
+            argv, self.fake_run(0, json.dumps(verdict) + "\n"))
+        self.assertEqual((code, payload["status"]), (0, "ok"))
+
     def test_ssh_original_command_new_form_only(self):
         os.environ["ACTIVEBAN_DRY_RUN"] = "1"
         argv = ["ban", "ip", "192.168.20.50", "3600", "--units",

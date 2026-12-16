@@ -15,6 +15,10 @@
 # initialise state, release existing self-applied bans first -- never
 # delete only the release-responsibility records. To roll back, restore
 # the old binary, old policy, and the backed-up state together.
+# fw-target.conf: Pi-hole instances are PIHOLE_INSTANCES="name=url ..."
+# (stable unit names, R92); the old PIHOLE_URLS form is rejected, so
+# rename it before starting the new daemon or Pi-hole checks fail
+# closed as unknown.
 # Scheduling the collector (timer/cron + keys) is operator work; this script only installs the collector program.
 # Secret files (nextcloud.json / llm.json / openai.key) are installed only
 # when you place the real files next to this script; it never creates their
