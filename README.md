@@ -2,9 +2,12 @@
 
 **activeban — SOCは備えだ** (*a SOC is something you build before you need it*)
 
-An **AI-driven active ban system** for home networks: **machine detection bans
+An **AI-driven active ban system** for home, SOHO, and small-business
+networks run by one or a few administrators: **machine detection bans
 a device immediately, an LLM reviews the ban afterwards and releases false
-positives, and a human has the final say.**
+positives, and a human has the final say.** The common constraint is not the
+building; it is that nobody can staff an overnight SOC, so an alert that
+needs immediate manual action at 3 a.m. is an alert that gets ignored.
 
 **The banning is the easy part. The point of activeban is the authority
 model**: who is allowed to ban, who is allowed to release, whose release
@@ -20,7 +23,7 @@ and pluggable:
   a CLI — or pipe one JSON object to `report --json-stdin` — works: a DNS
   monitor, Suricata, Zeek, a log watcher, …
   A published detector that speaks this contract:
-  [drift2alert](https://github.com/kure1919/drift2alert), a home-LAN
+  [drift2alert](https://github.com/kure1919/drift2alert), a LAN
   baseline anomaly monitor (DNS via Pi-hole today, router flow data
   planned). It is one detector among possible ones, not a required part.
 - **Enforcement** is delegated to registered executor commands
@@ -34,8 +37,9 @@ and pluggable:
   know it, and units succeed or fail independently. There is no
   legacy `ban_cmd` / `release_cmd` pair and no compatibility with
   old daemon/policy/state/interface versions: this is early
-  development for the author's own home, and breaking changes are
-  documented with their update procedure instead of migrated.
+  development, currently deployed on the author's own network, and
+  breaking changes are documented with their update procedure
+  instead of migrated.
   See `docs/integration.md` sections 4 and 7. Included executors:
   - Pi-hole v6 — REST API: the client (by MAC) is assigned to a
     dedicated group carrying a deny-all regex, per configured
@@ -51,9 +55,20 @@ and pluggable:
     executor command.
 
 > **Status: experimental "utakata" project** — *utakata* (泡沫) is foam on
-> water: here today, gone tomorrow. Built for the author's own home,
-> published in case it is useful to someone. Maintenance is best-effort
+> water: here today, gone tomorrow. Built for the author's own network
+> and published in case it is useful to someone running a similarly
+> small, thinly staffed network. Maintenance is best-effort
 > and may stop at any time. No promotion, no roadmap.
+
+### Who this is for
+
+A household, a SOHO network, or a small business where IT is one person —
+or a few people who also have other jobs — and there is no overnight
+monitoring desk. The design assumes a manageable LAN whose devices can be
+inventoried by MAC, detectors and executors the administrator controls,
+and a human who reviews outcomes later rather than approving every ban in
+advance. It is not a substitute for a staffed SOC, a NAC product, or
+endpoint management in a larger organisation.
 
 ## How it works
 
@@ -109,7 +124,7 @@ Rules:
   cleared only by human `unhold` (which also resets the count).
   Test-class releases and TTL expiry do not count.
   There is deliberately **no global ban cap** — if a vendor cloud is
-  compromised, most of your IoT may need banning at once.
+  compromised, most of your devices may need banning at once.
 - **Do-not-block list**: MACs in `policy.json` (routers, servers, phones, …)
   are refused for *every* role. Judge exclusions by the harm of stopping the
   device, not by device category.

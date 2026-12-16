@@ -632,7 +632,7 @@ stands — configure this before relying on LLM auto-release.
 
 The device table the review compares against (see "Event context"
 above). Place the real file next to `deploy.sh` (it is listed in
-`.gitignore` — it contains the home's device inventory) and the deploy
+`.gitignore` — it contains the deployment's device inventory) and the deploy
 script installs it to `/etc/activeban/` for the verification user.
 Build a skeleton from an existing MAC→name registry with
 `examples/make_device_profiles.py`, then fill in `expected` by hand.
@@ -739,7 +739,7 @@ canary.activeban.invalid
 ```
 
 From a test device, trigger it in any way that issues a DNS query through
-the house resolver — for example opening `http://canary.activeban.invalid/`
+the network resolver — for example opening `http://canary.activeban.invalid/`
 in a browser, or:
 
 ```sh
@@ -805,7 +805,7 @@ reason string.
 5. Limits: the probe device must actually use the observed resolver —
    a client doing DNS-over-HTTPS to an outside resolver bypasses the
    DNS observation point and the probe will not fire. A device that
-   cannot issue an arbitrary DNS query (most IoT appliances) cannot
+   cannot issue an arbitrary DNS query (most embedded appliances) cannot
    probe by itself; probe from a general-purpose device instead.
 
 ---

@@ -3,7 +3,7 @@ Detector-specific rules: port-scan decoy sensor.
 The evidence describes TCP SYN contact with a decoy address that runs no
 legitimate service (the only exception is maintenance SSH from the admin
 notebook, which the sensor suppresses before reporting). Contact with
-management ports on this address has no normal explanation: household
+management ports on this address has no normal explanation: ordinary client
 devices, discovery protocols, and vendor cloud services never need to
 open 22/23/445/3389/5900/6379/27017 on an unused address.
 
@@ -13,10 +13,10 @@ open 22/23/445/3389/5900/6379/27017 on an unused address.
   the source probed an address it had no reason to touch. Judge the
   contact, not an assumed infection.
 - Release only when the device profile and history together give a
-  concrete benign explanation (for example a known admin tool the owner
+  concrete benign explanation (for example a known admin tool the administrator
   runs, matching past released episodes of the same kind). Past releases
   alone are not a reason to release again.
-- If the source is a phone, computer, or other device the owner actively
+- If the source is a phone, computer, or other device a user actively
   uses and the contact is a single port with no scan pattern, weigh a
-  mistaken manual connection; if it is an IoT or camera device, there is
+  mistaken manual connection; if it is an embedded or camera device, there is
   no benign explanation and the ban should stand.

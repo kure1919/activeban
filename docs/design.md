@@ -2,14 +2,19 @@
 
 ## Why this exists
 
-Home networks are full of IoT devices whose firmware is rarely updated and
-whose vendor clouds are attractive mass targets. A homeowner cannot staff a
-SOC. The design goal is therefore: **machines respond at machine speed, an
-LLM cleans up false positives, and the human judges last** — the same shape
-as "build the harness first, then automate" applied to home defense.
+Home, SOHO, and small-business networks are full of devices whose firmware
+is rarely updated and whose vendor clouds are attractive mass targets:
+household IoT, printers, cameras, point-of-sale terminals, and the long
+tail of equipment nobody quite owns. The person responsible for such a
+network — a homeowner, or the one or few IT administrators in a small
+organisation — cannot staff an overnight SOC. The design goal is therefore:
+**machines respond at machine speed, an LLM cleans up false positives, and
+the human judges last** — the same shape as "build the harness first, then
+automate" applied to a thinly staffed network.
 
-Detection alone (alerts) does not scale for one person: alerts that require
-immediate manual action at 3 a.m. are alerts that get ignored. Response has
+Detection alone (alerts) does not scale for one person, or for a small IT
+team with no night desk: alerts that require immediate manual action at
+3 a.m. are alerts that get ignored. Response has
 to be automatic, which means the safety engineering has to live in the
 *authority structure*, not in hoping the detector is accurate.
 
@@ -80,7 +85,7 @@ are refused.
 
 A tempting safety measure is capping simultaneous or hourly bans. It is the
 wrong one: in a real mass-compromise (e.g. a vendor cloud breach), most of
-the house may need banning at once, and a cap would disarm the system
+the network may need banning at once, and a cap would disarm the system
 exactly when it matters. The realistic failure mode is per-device
 oscillation (machine bans → LLM releases → machine bans …), so damping is
 per-device: cooldowns scoped by trigger class, and escalation to the human
@@ -101,7 +106,7 @@ element timeout, so expiry does not depend on the daemon being alive).
   not cross the gateway. Acceptable when the priority is "stop it talking
   to the internet".
 - **Wi-Fi association refusal (hostapd deny + deauthenticate)**: the
-  strongest option for wireless IoT — the device leaves the network
+  strongest option for wireless devices — the device leaves the network
   entirely, lateral traffic included. Only works for clients of APs you
   control (e.g. OpenWrt); clients that roam to a vendor mesh node escape it.
 - Rules persist on a router while a daemon may not; always pair persistent
@@ -136,10 +141,10 @@ element timeout, so expiry does not depend on the daemon being alive).
   CrowdSec-style stack already guards the public face, it already
   fills that role.
 - Not a guarantee. A determined attacker already inside the LAN is out of
-  scope; this is a first-response system for commodity IoT compromise.
+  scope; this is a first-response system for commodity device compromise.
 - Device identity is MAC-keyed, and MACs are not proof of identity.
   Modern phones randomize MAC addresses (per-network by default, which
-  keeps a home device stable on your own SSID, but it is still not an
+  keeps a device stable on a given SSID, but it is still not an
   identity guarantee), and a device already on the LAN can spoof
   another device's MAC. Attribution and enforcement inherit that
   limit. An attacker who spoofs MACs to evade or redirect bans is an
