@@ -78,7 +78,8 @@ sys.exit(0 if derived == "ok" else 1)
 '''
 
 
-def make_daemon(tmp, executors=None, release_unowned=False):
+def make_daemon(tmp, executors=None, release_unowned=False,
+                refresh_ban=False):
     activeban.STATE_PATH = os.path.join(tmp, "state.json")
     activeban.LOG_PATH = os.path.join(tmp, "activeban.log")
     activeban.SPOOL_PATH = os.path.join(tmp, "spool.jsonl")
@@ -101,7 +102,8 @@ def make_daemon(tmp, executors=None, release_unowned=False):
         "trigger_classes": {"behavior": "normal", "manual": "manual"},
         "executors": executors or {
             "multi": {"enabled": True, "command": shim,
-                      "release_unowned": release_unowned}},
+                      "release_unowned": release_unowned,
+                      "refresh_ban_on_reconcile": refresh_ban}},
     }
     return activeban.Daemon(policy), os.path.join(tmp, "fake.json")
 
@@ -411,6 +413,161 @@ with tempfile.TemporaryDirectory() as tmp:
           and "multi" not in d2.state.data["applied"]
           and res["confirmed"])
 
+# R86 refresh_ban_on_reconcile=false (default): a converged
+# self-applied ban is not re-executed on later cycles.
+with tempfile.TemporaryDirectory() as tmp:
+    d, state = make_daemon(tmp)
+    ban(d)
+    res = d.reconcile_once()["multi"]
+    check("R86 false: converged, no re-execution",
+          res["confirmed"] and res["ops"] == 0)
+    check("R86 false: applied copy is false",
+          d.state.data["applied"]["multi"]
+          ["refresh_ban_on_reconcile"] is False)
+
+# R86 refresh=true: the self-applied ban is re-executed every
+# cycle even though desired/observed/applied agree, using the
+# remaining logical TTL; the logical expiry does not move.
+with tempfile.TemporaryDirectory() as tmp:
+    d, state = make_daemon(tmp, refresh_ban=True)
+    ban(d)
+    want = d.state.data["bans"][MAC]["multi"]["expires_at"]
+    # Simulate a short physical expiry (executor-side cap): the
+    # next cycle must re-ban and push the physical expiry back out.
+    cur = json.load(open(state))
+    for u in ("u1", "u2"):
+        cur[u]["mac:" + MAC] = int(time.time()) + 10
+    json.dump(cur, open(state, "w"))
+    calls = []
+    orig = d.runner.operate
+
+    def counting(eid, op, ttype, target, units, **kw):
+        calls.append((op, tuple(units), kw.get("ttl")))
+        return orig(eid, op, ttype, target, units, **kw)
+
+    d.runner.operate = counting
+    try:
+        res = d.reconcile_once()["multi"]
+        res2 = d.reconcile_once()["multi"]
+    finally:
+        d.runner.operate = orig
+    check("R86 true: re-executed every cycle, confirmed",
+          res["confirmed"] and res2["confirmed"]
+          and res["ops"] == 2 and res2["ops"] == 2
+          and [c[0] for c in calls] == ["ban", "ban"]
+          and all(set(c[1]) == {"u1", "u2"} for c in calls))
+    check("R86 true: ttl is remaining logical ttl",
+          all(0 < c[2] <= want - int(time.time()) + 5
+              for c in calls))
+    check("R86 true: logical expiry unchanged, record kept",
+          d.state.data["bans"][MAC]["multi"]["expires_at"] == want
+          and d.state.data["applied"]["multi"]["units"]["u1"]
+          ["targets"]["mac:" + MAC]["command_expires_at"] == want
+          and json.load(open(state))["u1"]["mac:" + MAC]
+          > int(time.time()) + 3000)
+    check("R86 true: applied copy is true",
+          d.state.data["applied"]["multi"]
+          ["refresh_ban_on_reconcile"] is True)
+
+# R86 refresh=true: an unowned ban is never refreshed or adopted.
+with tempfile.TemporaryDirectory() as tmp:
+    d, state = make_daemon(tmp, refresh_ban=True)
+    seed_unowned(state)
+    before = json.load(open(state))
+    ban(d)
+    res = d.reconcile_once()["multi"]
+    check("R86 true: unowned ban not refreshed, not adopted",
+          res["confirmed"] and res["ops"] == 0
+          and json.load(open(state)) == before
+          and "multi" not in d.state.data["applied"])
+
+# R86 refresh=true: after logical TTL expiry the ban is released
+# and never re-banned.
+with tempfile.TemporaryDirectory() as tmp:
+    d, state = make_daemon(tmp, refresh_ban=True)
+    ban(d)
+    d.reconcile_once()
+    d.state.data["bans"][MAC]["multi"]["expires_at"] = \
+        int(time.time()) - 1
+    d.tick()
+    calls = []
+    orig = d.runner.operate
+
+    def counting2(eid, op, ttype, target, units, **kw):
+        calls.append(op)
+        return orig(eid, op, ttype, target, units, **kw)
+
+    d.runner.operate = counting2
+    try:
+        res = d.reconcile_once()["multi"]
+        res2 = d.reconcile_once()["multi"]
+    finally:
+        d.runner.operate = orig
+    check("R86 true: TTL expiry releases, no re-ban",
+          calls == ["release"]
+          and json.load(open(state)) == {"u1": {}, "u2": {}}
+          and "multi" not in d.state.data["applied"]
+          and res["confirmed"] and res2["ops"] == 0)
+
+# R86 refresh=true: a human release arriving during CHECK wins
+# over the planned refresh (desired revalidation); the next
+# cycle releases instead of re-banning.
+with tempfile.TemporaryDirectory() as tmp:
+    d, state = make_daemon(tmp, refresh_ban=True)
+    ban(d)
+    orig_check = d.runner.check
+
+    def check_then_release(eid, **kw):
+        out = orig_check(eid, **kw)
+        d.handle("human", {"cmd": "release", "mac": MAC})
+        return out
+
+    calls = []
+    orig = d.runner.operate
+
+    def counting3(eid, op, ttype, target, units, **kw):
+        calls.append(op)
+        return orig(eid, op, ttype, target, units, **kw)
+
+    d.runner.check = check_then_release
+    d.runner.operate = counting3
+    try:
+        d.reconcile_once()
+    finally:
+        d.runner.check = orig_check
+        d.runner.operate = orig
+    check("R86 true: human release during CHECK suppresses refresh",
+          calls == [] and json.load(open(state))["u1"] != {})
+    res = d.reconcile_once()["multi"]
+    check("R86 true: next cycle releases, confirmed",
+          res["confirmed"]
+          and json.load(open(state)) == {"u1": {}, "u2": {}}
+          and "multi" not in d.state.data["applied"])
+
+# R86 refresh=true: CHECK unknown suppresses refresh on that
+# unit only; the healthy unit still refreshes. A refresh
+# failure on one unit keeps the other unit's record.
+with tempfile.TemporaryDirectory() as tmp:
+    d, state = make_daemon(tmp, refresh_ban=True)
+    ban(d)
+    open(state + ".unknown-u2", "w").close()
+    res = d.reconcile_once()["multi"]
+    check("R86 true: unknown unit not refreshed, healthy is",
+          res["ops"] == 1 and not res["confirmed"]
+          and res["unknown_units"] == ["u2"]
+          and "u2" in d.state.data["applied"]["multi"]["units"])
+    os.unlink(state + ".unknown-u2")
+    open(state + ".fail-u2", "w").close()
+    res = d.reconcile_once()["multi"]
+    check("R86 true: refresh partial failure keeps records",
+          res["status"] == "partial" and not res["confirmed"]
+          and "mac:" + MAC in d.state.data["applied"]["multi"]
+          ["units"]["u2"]["targets"])
+    os.unlink(state + ".fail-u2")
+    res = d.reconcile_once()["multi"]
+    check("R86 true: refresh retry converges confirmed",
+          res["confirmed"] and res["ops"] == 2)
+
 # policy validation: interface/units/legacy keys and bad timeout
 for bad in ({"interface": "unit"}, {"units": ["u1"]},
             {"timeout_seconds": "60"}, {"timeout_seconds": True},
@@ -463,6 +620,32 @@ try:
 except ValueError:
     rejected = True
 check("R87 applied release_unowned copy must be boolean", rejected)
+check("R86 refresh_ban_on_reconcile defaults to false",
+      reg["x"]["refresh_ban_on_reconcile"] is False)
+for bad in ("true", 1, 0, None, []):
+    try:
+        activeban.validate_executors({"executors": {
+            "x": {"command": "/bin/true",
+                  "refresh_ban_on_reconcile": bad}}})
+        rejected = False
+    except ValueError:
+        rejected = True
+    check("R86 refresh_ban_on_reconcile rejects non-boolean %r"
+          % (bad,), rejected)
+reg = activeban.validate_executors({"executors": {
+    "x": {"command": "/bin/true",
+          "refresh_ban_on_reconcile": True}}})
+check("R86 refresh_ban_on_reconcile true accepted",
+      reg["x"]["refresh_ban_on_reconcile"] is True)
+bad_state = activeban._empty_state()
+bad_state["applied"]["x"] = {"command": "/bin/true", "units": {},
+                             "refresh_ban_on_reconcile": "yes"}
+try:
+    activeban.validate_state(bad_state)
+    rejected = False
+except ValueError:
+    rejected = True
+check("R86 applied refresh copy must be boolean", rejected)
 
 # response validation: malformed operate response is all-false
 with tempfile.TemporaryDirectory() as tmp:

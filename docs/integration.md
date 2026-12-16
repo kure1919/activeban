@@ -409,7 +409,8 @@ Executors are registered in `policy.json` (section 7):
                    "command": "/usr/local/sbin/activeban-ip",
                    "release_unowned": true},
     "flint-kick": {"enabled": false, "command": "/usr/local/sbin/activeban-flint",
-                   "timeout_seconds": 60, "release_unowned": false}
+                   "timeout_seconds": 60, "release_unowned": false,
+                   "refresh_ban_on_reconcile": true}
   }
 }
 ```
@@ -435,6 +436,33 @@ supported. With `false`, an unowned ban is left alone; if the
 executor has no physical TTL, a ban whose result was unknown can
 then remain indefinitely. Observing an unowned ban never creates an
 applied record, and no history of unknown results is kept.
+
+`refresh_ban_on_reconcile` (boolean, default `false`) makes the
+daemon re-execute a self-applied ban on every reconcile cycle even
+when desired, observed and applied already agree, passing the
+remaining logical TTL through the existing ban path (desired is
+revalidated immediately before execution, so a human release or
+logical-TTL expiry still wins). Unowned bans are never refreshed
+or adopted, and a unit whose check is unknown is not operated on.
+This exists for executors whose physical ban lifetime is shorter
+than the logical TTL: the executor caps each physical ban and the
+existing reconcile cycle keeps extending it, with no new timer, no
+physical-expiry record and no scheduler in the daemon, which does
+not know the physical cap or refresh interval. The shipped setting
+is `true` for flint-kick only: hostapd on the bench hardware
+(OpenWrt 25.12.6, wpad-mbedtls 2025.08.26) wraps `ban_time`
+multiplication at 32 bits, so the flint executor must cap the
+final physical TTL, grace included, at 1,800 seconds
+(`min(remaining logical TTL + grace, 1800)`), extend an existing
+ban by re-banning without an intervening release, and omit
+`expires_at` from check targets (the physical expiry is not the
+logical expiry). Whether re-banning extends the existing hostapd
+ban without a gap must be verified on both APs before enabling
+(see the flint-kick design sheet). If a refresh cannot run before
+the physical expiry — communication failure, daemon stopped — a
+gap in enforcement can occur; uninterrupted enforcement is not
+guaranteed. Keep the reconcile interval plus executor timeouts
+well below the executor's physical cap.
 
 ### Invocation
 
@@ -539,7 +567,7 @@ executes it. Because `PIHOLE_PASSWORD` is a credential, keep
 |---|---|---|---|
 | `fw.d/activeban-pihole` | one per configured Pi-hole server (unit id = stable instance name from `PIHOLE_INSTANCES`, separated from the URL) | Assigns the client, keyed by MAC, exclusively to a dedicated group whose only list entry is a deny-all regex (`.*`); release removes the assignment (deleting the client entry when the ban group was its only group). Success is judged by re-reading the client entry and verifying the blocking mechanism (ban group enabled, deny-all regex present/enabled/assigned to exactly that group) on that server; `check` reports `effective: false` when the mechanism is broken so reconcile re-bans to repair it. A one-sided success is kept as that unit's applied record and the other unit is repaired by reconcile — there is no cross-unit rollback. | The group and regex entry persist on each Pi-hole; membership is daemon-driven via release/TTL. DNS-layer only: it stops name resolution for devices that use Pi-hole, not direct-IP traffic or DNS-over-HTTPS to an outside resolver. The executor owns the Pi-hole client entry of any MAC it bans. |
 | `fw.d/activeban-ip` (nft-wan) | one (the gateway) | nft forward drop on the gateway via an SSH forced command, with CIDR/protected-IP guards. | Passes TTL to nft as an element timeout (daemon TTL + grace) as well. **Not yet verified on real hardware**; bench it (offload, fw4 priority, NAT matching) and use `ACTIVEBAN_DRY_RUN=1` first. See the script header. |
-| flint-kick | one per BSS | hostapd deny + deauthenticate. | Registered `enabled: false` until the bench work (including physical-TTL verification) is done. |
+| flint-kick | one per BSS | hostapd deny + deauthenticate. Not implemented yet. | Registered `enabled: false`. Bench-verified 2026-12-16 on both APs: hostapd `ban_time` wraps at 32 bits, so the executor must cap the final physical TTL (grace included) at 1,800 s and rely on `refresh_ban_on_reconcile: true` to extend it every cycle without an intervening release; verify that extension on both APs before enabling. A refresh missed past the physical expiry leaves an enforcement gap. |
 
 ---
 
@@ -554,7 +582,7 @@ executes it. Because `PIHOLE_PASSWORD` is a credential, keep
 | `default_ttl_seconds` | Ban lifetime when an event/manual ban does not supply one. |
 | `min_ttl_seconds`, `max_ttl_seconds` | Clamp applied to every supplied TTL (defaults 60 and 604800). A detector cannot create a near-zero or effectively permanent ban. |
 | `flap_threshold` | Number of releases after which a device is held for human judgement. |
-| `executors` | Executor registry: per executor `enabled`, `command` (absolute path), `target_type`, `target_all`, `include`, `exclude`, `timeout_seconds`, `release_unowned` (boolean, default `false`; see section 4). Unit composition is not configured here; the executor owns it (section 4/7). Old `ban_cmd` / `release_cmd` keys are rejected. |
+| `executors` | Executor registry: per executor `enabled`, `command` (absolute path), `target_type`, `target_all`, `include`, `exclude`, `timeout_seconds`, `release_unowned` and `refresh_ban_on_reconcile` (booleans, default `false`; see section 4). Unit composition is not configured here; the executor owns it (section 4/7). Old `ban_cmd` / `release_cmd` keys are rejected. |
 | `role_users` | Map of local usernames to `machine` or `llm`. Root is always `human`. |
 | `detectors` | Map of local usernames to detector IDs, e.g. `{"qdetect": "drift2alert"}`. The daemon stamps each report with the detector ID of the authenticated UID (`SO_PEERCRED`); a `detector_id` field in the report body is ignored. Registration alone grants no role — `machine` still comes only from `role_users`. Different detectors that need different judgement rules need different UIDs. An unregistered machine can still ban, but LLM auto-release is held. |
 | `reconcile_interval_seconds` | Period of the Reconcile thread's overall reconciliation (default 60). Command saves also wake it early; the period is not replaced by the wake. |
@@ -822,7 +850,8 @@ test-class releases and TTL expiry do not increment the count (R40).
                    "release_unowned": true},
     "flint-kick": {"enabled": false,
                    "command": "/usr/local/sbin/activeban-flint",
-                   "release_unowned": false}
+                   "release_unowned": false,
+                   "refresh_ban_on_reconcile": true}
   },
   "collector": {
     "neigh_path": "/var/lib/activeban/router_neigh.txt",
@@ -838,8 +867,9 @@ Per executor: `enabled`, `command` (absolute path), `target_type`,
 `target_all` (default **true** — an omitted value allows every
 device, so a configuration mistake acts loudly rather than silently
 doing nothing), `include`, `exclude` (exclude always wins),
-`timeout_seconds`, and `release_unowned` (boolean, default
-**false**; section 4). There is no interface-selection key and no
+`timeout_seconds`, `release_unowned` and
+`refresh_ban_on_reconcile` (booleans, default **false**;
+section 4). There is no interface-selection key and no
 unit list in policy.
 `do_not_block` wins over every executor. Invalid registry entries
 are rejected whole; there is no partial adoption or fallback.
@@ -925,11 +955,15 @@ by reconcile, never rolled back. Shipped executors:
   real hardware**; bench it (offload, fw4 priority, NAT matching)
   and use `ACTIVEBAN_DRY_RUN=1` first. See the script header.
 - `flint-kick` (hostapd deny + deauth, one unit per BSS) is not
-  implemented yet; register it `enabled: false` until the bench work
-  is done.
+  implemented yet; register it `enabled: false` with
+  `refresh_ban_on_reconcile: true` (physical TTL capped at
+  1,800 s including grace; see section 4) until the executor is
+  implemented and ban extension without release is verified on
+  both APs.
 
 Applied records are per unit and carry a copy of the executor's
-`command`, `timeout_seconds`, and `release_unowned`, so an executor
+`command`, `timeout_seconds`, `release_unowned`, and
+`refresh_ban_on_reconcile`, so an executor
 removed from the registry keeps being observed and released through
 its copied command only while those records remain — including
 unowned bans when the copied `release_unowned` is `true`. That

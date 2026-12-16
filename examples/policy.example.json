@@ -35,7 +35,8 @@
   "flint-kick": {
    "enabled": false,
    "command": "/usr/local/sbin/activeban-flint",
-   "release_unowned": false
+   "release_unowned": false,
+   "refresh_ban_on_reconcile": true
   }
  },
  "collector": {

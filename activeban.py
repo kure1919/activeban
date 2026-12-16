@@ -370,6 +370,17 @@ def validate_executors(policy):
     内部構造を意識せず、この boolean だけで判定する。true は
     CHECK が当該 executor 専用の執行領域だけを報告することが
     前提で、起動前から存在する未所有 BAN も解除対象になる。
+    refresh_ban_on_reconcile（既定 false、R86）は、desired・
+    observed・applied が一致していても自己執行 BAN を毎周期
+    再執行するかどうか。物理 BAN の期限が論理期限より短い
+    executor が、既存 reconcile 周期で物理期限を延長し続ける
+    ための条件追加であり、daemon は物理 TTL の値・上限・
+    更新間隔を知らない（新規タイマー・物理期限記録・更新
+    スケジューラは持たない）。未所有 BAN は再執行しない。
+    再執行が物理期限内に間に合うかは reconcile 周期と
+    executor 側の物理上限の運用条件であり、通信障害や
+    daemon 停止で間に合わなければ遮断の隙間が発生し得る
+    （完全な連続遮断は保証しない）。
     """
     for key in ("ban_cmd", "release_cmd", "legacy_executor"):
         if key in policy:
@@ -389,19 +400,22 @@ def validate_executors(policy):
             raise ValueError("executors.%s must be an object" % eid)
         unknown = set(cfg) - {"enabled", "command", "target_all",
                               "include", "exclude", "target_type",
-                              "timeout_seconds", "release_unowned"}
+                              "timeout_seconds", "release_unowned",
+                              "refresh_ban_on_reconcile"}
         if unknown:
             raise ValueError("executors.%s has unknown keys: %s"
                              % (eid, sorted(unknown)))
         enabled = cfg.get("enabled", True)
         target_all = cfg.get("target_all", True)  # 既定は暗黙の全許可
         release_unowned = cfg.get("release_unowned", False)
+        refresh_ban = cfg.get("refresh_ban_on_reconcile", False)
         if not isinstance(enabled, bool) \
                 or not isinstance(target_all, bool) \
-                or not isinstance(release_unowned, bool):
+                or not isinstance(release_unowned, bool) \
+                or not isinstance(refresh_ban, bool):
             raise ValueError(
-                "executors.%s enabled/target_all/release_unowned "
-                "must be boolean" % eid)
+                "executors.%s enabled/target_all/release_unowned/"
+                "refresh_ban_on_reconcile must be boolean" % eid)
         command = cfg.get("command")
         if enabled and (not isinstance(command, str)
                         or not command.startswith("/")):
@@ -429,7 +443,8 @@ def validate_executors(policy):
                                       "executors.%s.exclude" % eid),
             "target_type": target_type,
             "timeout_seconds": timeout,
-            "release_unowned": release_unowned}
+            "release_unowned": release_unowned,
+            "refresh_ban_on_reconcile": refresh_ban}
     return registry
 
 
@@ -909,16 +924,17 @@ def validate_state(data):
     for eid, entry in data["applied"].items():
         if not isinstance(entry, dict) \
                 or set(entry) - {"command", "timeout_seconds",
-                                 "release_unowned", "units"} \
+                                 "release_unowned",
+                                 "refresh_ban_on_reconcile", "units"} \
                 or not isinstance(entry.get("units"), dict):
             raise ValueError("state.applied.%s is malformed" % eid)
         if entry.get("command") is not None and \
                 not isinstance(entry["command"], str):
             raise ValueError("state.applied.%s.command malformed" % eid)
-        if "release_unowned" in entry and \
-                not isinstance(entry["release_unowned"], bool):
-            raise ValueError(
-                "state.applied.%s.release_unowned malformed" % eid)
+        for flag in ("release_unowned", "refresh_ban_on_reconcile"):
+            if flag in entry and not isinstance(entry[flag], bool):
+                raise ValueError(
+                    "state.applied.%s.%s malformed" % (eid, flag))
         for unit, urec in entry["units"].items():
             if not _valid_unit_id(unit) \
                     or not isinstance(urec, dict) \
@@ -2974,7 +2990,11 @@ class Daemon:
         計画（Unit×対象）:
           desired有・absent/非有効        -> BAN
           desired有・present・自己・期限不一致 -> BAN（期限更新）
-          desired有・present・未所有        -> 静観
+          desired有・present・自己・一致    ->
+            refresh_ban_on_reconcile=true の executor だけ
+            BAN 再執行（R86。物理期限の延長は executor 側の
+            実現方法であり daemon は関与しない）
+          desired有・present・未所有        -> 静観（再執行もしない）
           desired無・present・自己          -> RELEASE
           desired無・present・未所有        -> release_unowned が
             true の executor だけ RELEASE、false は静観（R87）
@@ -3026,7 +3046,10 @@ class Daemon:
             # 永続管理領域は作らない。記録が無い退役 executor は
             # 照合対象自体にならない。
             entry["release_unowned"] = cfg["release_unowned"]
+            entry["refresh_ban_on_reconcile"] = \
+                cfg["refresh_ban_on_reconcile"]
         release_unowned = entry.get("release_unowned", False)
+        refresh_ban = entry.get("refresh_ban_on_reconcile", False)
         units_applied = entry.setdefault("units", {})
         timeout = entry.get("timeout_seconds")
         desired = self._desired_targets(data, eid, snap)
@@ -3062,8 +3085,9 @@ class Daemon:
                 self.log.write("applied_save_failed", executor=eid)
             return ok
 
-        # 実行情報複写（command/timeout/release_unowned）が policy
-        # 変更で古くなっていたら、記録がある間に保存して退役後の
+        # 実行情報複写（command/timeout/release_unowned/
+        # refresh_ban_on_reconcile）が policy 変更で古く
+        # なっていたら、記録がある間に保存して退役後の
         # 判定材料を最新に保つ。保存できなければ物理操作しない。
         if cfg and any(u.get("targets")
                        for u in units_applied.values()) \
@@ -3107,15 +3131,22 @@ class Daemon:
                 if obs is None or not obs["effective"]:
                     plan.setdefault(("ban", key), []).append(unit)
                 elif tkey in applied_targets:
-                    if applied_targets[tkey]["command_expires_at"] \
-                            != want["expires_at"]:
-                        plan.setdefault(("ban", key), []).append(unit)
-                    elif obs.get("expires_at") is not None and abs(
-                            obs["expires_at"] - want["expires_at"]) > 5:
-                        # R26: 読み戻した物理期限のずれを修復する。
+                    if refresh_ban \
+                            or applied_targets[tkey][
+                                "command_expires_at"] \
+                            != want["expires_at"] \
+                            or (obs.get("expires_at") is not None
+                                and abs(obs["expires_at"]
+                                        - want["expires_at"]) > 5):
+                        # 期限不一致・読み戻し物理期限のずれ
+                        # （R26）の修復、または refresh_ban_on_
+                        # reconcile=true の毎周期再執行（R86）。
+                        # 執行直前の Desired 再確認と残余 TTL
+                        # 算出は既存 BAN 経路をそのまま使う。
                         plan.setdefault(("ban", key), []).append(unit)
                 # 未所有 BAN は静観する（期限不明でも F36 の
-                # 割り切り。Applied は生成しない）。
+                # 割り切り。Applied は生成せず、refresh でも
+                # 再執行しない）。
             for key in targets:
                 if key in desired:
                     continue

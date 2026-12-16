@@ -34,7 +34,14 @@ to be automatic, which means the safety engineering has to live in the
    is kept, never rolled back). Whether an observed ban with no
    self-applied record is released once undesired is a per-executor
    boolean (`release_unowned`, default false); the daemon does not
-   know or care whether the executor has a physical TTL. There is no
+   know or care whether the executor has a physical TTL. A second
+   per-executor boolean (`refresh_ban_on_reconcile`, default
+   false) re-executes a self-applied ban every reconcile cycle so
+   an executor whose physical ban lifetime is shorter than the
+   logical TTL can cap each physical ban and have the existing
+   cycle extend it — no daemon timer, physical-expiry record or
+   scheduler, and unowned bans are never refreshed. A refresh
+   missed past the physical expiry leaves an enforcement gap. There is no
    legacy command-pair interface and no compatibility layer for old
    daemon/policy/state versions.
 4. **LLM verification**: a separate process running as its own user. After
