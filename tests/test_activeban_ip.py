@@ -110,8 +110,8 @@ class FakeRunner:
 
 class IpExecutorTest(unittest.TestCase):
     ENV = {"ACTIVEBAN_WAN_IFACE": WAN,
-           "ACTIVEBAN_ALLOWED_CIDRS": "192.168.20.0/24 fd00::/64",
-           "ACTIVEBAN_PROTECTED_IPS": "192.168.20.1",
+           "ACTIVEBAN_ALLOWED_CIDRS": "192.168.200.0/24 fd00::/64",
+           "ACTIVEBAN_PROTECTED_IPS": "192.168.200.1",
            "ACTIVEBAN_NFT_GRACE": "300"}
 
     def setUp(self):
@@ -167,7 +167,7 @@ class IpExecutorTest(unittest.TestCase):
 class TestParseArgvAndGuard(IpExecutorTest):
     def test_release_format_validation_kept(self):
         for bad in ("fe80::1", "127.0.0.1", "224.0.0.1", "0.0.0.0",
-                    "192.168.20.0/24", "junk"):
+                    "192.168.200.0/24", "junk"):
             with self.assertRaises(Exception, msg=bad):
                 ip_exec.parse_argv(["release", "ip", bad, "--units",
                                     '["gateway"]'])
@@ -176,15 +176,15 @@ class TestParseArgvAndGuard(IpExecutorTest):
         # Target is outside the (changed) allowed CIDRs and now on
         # the protected list: release must still remove it.
         os.environ["ACTIVEBAN_ALLOWED_CIDRS"] = "192.168.99.0/24"
-        os.environ["ACTIVEBAN_PROTECTED_IPS"] = "192.168.20.50"
+        os.environ["ACTIVEBAN_PROTECTED_IPS"] = "192.168.200.50"
         runner = FakeRunner()
-        code, payload, _ = self.run_local("release", "192.168.20.50",
+        code, payload, _ = self.run_local("release", "192.168.200.50",
                                           runner=runner)
         self.assertEqual(code, 0)
         self.assertEqual(payload["status"], "ok")
         self.assertEqual(payload["op"], "release")
         self.assertEqual(payload["target_type"], "ip")
-        self.assertEqual(payload["target"], "192.168.20.50")
+        self.assertEqual(payload["target"], "192.168.200.50")
         self.assertEqual(payload["results"],
                          [{"unit": "gateway", "success": True}])
         self.assertTrue(any(a[:2] == ["delete", "element"]
@@ -199,7 +199,7 @@ class TestParseArgvAndGuard(IpExecutorTest):
         self.assertEqual(payload["results"],
                          [{"unit": "gateway", "success": False}])
         self.assertEqual(runner.calls, [])  # no rebuild side effect
-        code, _, _ = self.run_local("ban", "192.168.20.1", 3600,
+        code, _, _ = self.run_local("ban", "192.168.200.1", 3600,
                                     runner=FakeRunner())
         self.assertEqual(code, 1)  # statically protected
 
@@ -218,17 +218,17 @@ class TestSetParsing(IpExecutorTest):
     def test_missing_expires_is_unknown_not_empty(self):
         with self.assertRaises(ip_exec.UnknownError):
             ip_exec.parse_set_elements(
-                set_obj("banned4", [("192.168.20.50", None)]),
+                set_obj("banned4", [("192.168.200.50", None)]),
                 "banned4", require_expires=True)
 
     def test_unreadable_elements_are_unknown(self):
-        for elems in ([({"prefix": {"addr": "192.168.20.0",
+        for elems in ([({"prefix": {"addr": "192.168.200.0",
                                      "len": 24}}, 100)],
                       [("not-an-ip", 100)],
                       [("fd00::50", 100)],          # wrong family
-                      [("192.168.20.50", "soon")],  # bad expires
-                      [("192.168.20.50", 100),
-                       ("192.168.20.50", 200)]):    # duplicate
+                      [("192.168.200.50", "soon")],  # bad expires
+                      [("192.168.200.50", 100),
+                       ("192.168.200.50", 200)]):    # duplicate
             body = {"elem": [{"elem": {"val": v, "expires": e}}
                              for v, e in elems]}
             with self.assertRaises(ip_exec.UnknownError, msg=repr(elems)):
@@ -256,7 +256,7 @@ class TestStructureValidation(IpExecutorTest):
 
     def test_valid_structure(self):
         problems, preserved, dropped = self.validate(table_objects(
-            elems4=[("192.168.20.50", 1000)]))
+            elems4=[("192.168.200.50", 1000)]))
         self.assertEqual(problems, [])
         self.assertEqual(len(preserved), 1)
         self.assertEqual(dropped, 0)
@@ -346,7 +346,7 @@ class TestRebuild(IpExecutorTest):
 
     def test_broken_structure_preserves_readable_elements(self):
         objects = table_objects(
-            elems4=[("192.168.20.50", 1000), ("192.168.20.51", None)],
+            elems4=[("192.168.200.50", 1000), ("192.168.200.51", None)],
             elems6=[("fd00::50", 2000)])
         objects = [o for o in objects if "rule" not in o] \
             + [o for o in objects if "rule" in o][1:]  # break a rule
@@ -359,8 +359,8 @@ class TestRebuild(IpExecutorTest):
         self.assertEqual(payload["preserved_elements"], 3)
         self.assertEqual(payload["dropped_elements"], 0)
         script = runner.scripts()[0]
-        self.assertIn("192.168.20.50 timeout 1000s", script)
-        self.assertIn("192.168.20.51", script)  # kept, no timeout
+        self.assertIn("192.168.200.50 timeout 1000s", script)
+        self.assertIn("192.168.200.51", script)  # kept, no timeout
         self.assertIn("fd00::50 timeout 2000s", script)
 
     def test_failed_rebuild_check_unknown_not_rebuilt(self):
@@ -401,13 +401,13 @@ class TestRebuild(IpExecutorTest):
 class TestBan(IpExecutorTest):
     def test_existing_element_delete_then_add_one_transaction(self):
         runner = FakeRunner(sets={"banned4": set_json(
-            "banned4", [("192.168.20.50", 100)])})
-        code, payload, _ = self.run_local("ban", "192.168.20.50", 3600,
+            "banned4", [("192.168.200.50", 100)])})
+        code, payload, _ = self.run_local("ban", "192.168.200.50", 3600,
                                           runner=runner)
         self.assertEqual(code, 0)
         self.assertEqual(payload["status"], "ok")
         self.assertEqual(payload["target_type"], "ip")
-        self.assertEqual(payload["target"], "192.168.20.50")
+        self.assertEqual(payload["target"], "192.168.200.50")
         self.assertEqual(payload["results"],
                          [{"unit": "gateway", "success": True}])
         self.assertEqual(payload["timeout_seconds"], 3900)
@@ -415,12 +415,12 @@ class TestBan(IpExecutorTest):
         self.assertEqual(len(scripts), 1)
         lines = scripts[0].splitlines()
         self.assertEqual(lines[0], "delete element inet activeban_wan "
-                                   "banned4 { 192.168.20.50 }")
-        self.assertIn("192.168.20.50 timeout 3900s", lines[1])
+                                   "banned4 { 192.168.200.50 }")
+        self.assertIn("192.168.200.50 timeout 3900s", lines[1])
 
     def test_absent_element_plain_add(self):
         runner = FakeRunner()
-        code, _payload, _ = self.run_local("ban", "192.168.20.50", 3600,
+        code, _payload, _ = self.run_local("ban", "192.168.200.50", 3600,
                                            runner=runner)
         self.assertEqual(code, 0)
         self.assertNotIn("delete element", runner.scripts()[0])
@@ -430,10 +430,10 @@ class TestBan(IpExecutorTest):
         # transaction (delete fails), absent on the retry read.
         runner = FakeRunner(
             sets={"banned4": [set_json("banned4",
-                                       [("192.168.20.50", 5)]),
+                                       [("192.168.200.50", 5)]),
                               set_json("banned4")]},
             script_rcs=[1, 0])
-        code, _payload, _ = self.run_local("ban", "192.168.20.50", 3600,
+        code, _payload, _ = self.run_local("ban", "192.168.200.50", 3600,
                                            runner=runner)
         self.assertEqual(code, 0)
         self.assertEqual(len(runner.scripts()), 2)
@@ -443,8 +443,8 @@ class TestBan(IpExecutorTest):
 class TestRelease(IpExecutorTest):
     def test_residual_element_is_failure_not_success(self):
         runner = FakeRunner(sets={"banned4": set_json(
-            "banned4", [("192.168.20.50", 100)])})
-        code, payload, _ = self.run_local("release", "192.168.20.50",
+            "banned4", [("192.168.200.50", 100)])})
+        code, payload, _ = self.run_local("release", "192.168.200.50",
                                           runner=runner)
         self.assertEqual(code, 1)
         self.assertEqual(payload["status"], "failed")
@@ -454,7 +454,7 @@ class TestRelease(IpExecutorTest):
 
     def test_absent_element_is_idempotent_success(self):
         runner = FakeRunner(delete_rc=1)  # delete of absent element
-        code, payload, _ = self.run_local("release", "192.168.20.50",
+        code, payload, _ = self.run_local("release", "192.168.200.50",
                                           runner=runner)
         self.assertEqual(code, 0)
         self.assertEqual(payload["status"], "ok")
@@ -464,7 +464,7 @@ class TestRelease(IpExecutorTest):
     def test_unreadable_verification_is_failed_not_success(self):
         runner = FakeRunner(sets={"banned4": (1, "", "Operation not "
                                               "permitted")})
-        code, payload, _ = self.run_local("release", "192.168.20.50",
+        code, payload, _ = self.run_local("release", "192.168.200.50",
                                           runner=runner)
         # ban/release have no unknown status in the Unit IF: an
         # unverifiable release is a failed unit.
@@ -477,7 +477,7 @@ class TestRelease(IpExecutorTest):
 class TestCheck(IpExecutorTest):
     def test_check_reports_logical_deadlines(self):
         runner = FakeRunner(sets={
-            "banned4": set_json("banned4", [("192.168.20.50", 3900)]),
+            "banned4": set_json("banned4", [("192.168.200.50", 3900)]),
             "banned6": set_json("banned6", [("fd00:0::50", 600)])})
         code, payload, _ = self.run_local("check", runner=runner)
         self.assertEqual(code, 0)
@@ -486,14 +486,14 @@ class TestCheck(IpExecutorTest):
         self.assertNotIn("targets", payload)
         self.assertEqual(payload["units"], [
             {"unit": "gateway", "success": True, "targets": [
-                {"type": "ip", "value": "192.168.20.50",
+                {"type": "ip", "value": "192.168.200.50",
                  "expires_at": NOW + 3600},
                 {"type": "ip", "value": "fd00::50",
                  "expires_at": NOW + 300}]}])
 
     def test_check_unknown_never_fakes_empty(self):
         runner = FakeRunner(sets={"banned4": set_json(
-            "banned4", [("192.168.20.50", None)])})  # no expires
+            "banned4", [("192.168.200.50", None)])})  # no expires
         code, payload, _ = self.run_local("check", runner=runner)
         self.assertEqual(code, 4)
         self.assertEqual(payload["status"], "unknown")
@@ -528,14 +528,14 @@ class TestDryRun(IpExecutorTest):
                       commands)
 
     def test_dry_ban_and_release_show_commands(self):
-        code, payload = self.run_dry("ban", "192.168.20.50", 3600)
+        code, payload = self.run_dry("ban", "192.168.200.50", 3600)
         self.assertEqual(code, 0)
         commands = "\n".join(payload["commands"])
         self.assertIn("nft -j list set inet activeban_wan banned4",
                       commands)
         self.assertIn("add element inet activeban_wan banned4 "
-                      "{ 192.168.20.50 timeout 3900s }", commands)
-        code, payload = self.run_dry("release", "192.168.20.50")
+                      "{ 192.168.200.50 timeout 3900s }", commands)
+        code, payload = self.run_dry("release", "192.168.200.50")
         self.assertEqual(code, 0)
         commands = "\n".join(payload["commands"])
         self.assertIn("nft delete element inet activeban_wan banned4",
@@ -546,11 +546,11 @@ class TestUnitIf(IpExecutorTest):
     MAC = "aa:bb:cc:dd:ee:ff"
 
     def test_old_form_without_units_is_rejected(self):
-        for argv in (["ban", "ip", "192.168.20.50", "3600"],
-                     ["release", "ip", "192.168.20.50"],
-                     ["ban", "ip", "192.168.20.50", "3600",
+        for argv in (["ban", "ip", "192.168.200.50", "3600"],
+                     ["release", "ip", "192.168.200.50"],
+                     ["ban", "ip", "192.168.200.50", "3600",
                       '["gateway"]'],            # missing --units flag
-                     ["release", "ip", "192.168.20.50", "--units"],
+                     ["release", "ip", "192.168.200.50", "--units"],
                      ["check", "--units", '["gateway"]'],
                      ["frobnicate"]):
             code, payload = self.run_main(argv)
@@ -564,7 +564,7 @@ class TestUnitIf(IpExecutorTest):
         for raw in ("[]", "not json", '"gateway"', "{}", "[1]",
                     '[""]', '["gateway", null]', '["gate\\u0001way"]',
                     '["%s"]' % ("x" * 257)):
-            argv = ["ban", "ip", "192.168.20.50", "3600",
+            argv = ["ban", "ip", "192.168.200.50", "3600",
                     "--units", raw]
             code, payload = self.run_main(argv)
             self.assertEqual(code, 1, raw)
@@ -575,7 +575,7 @@ class TestUnitIf(IpExecutorTest):
 
     def test_duplicate_units_fail_and_report_distinct(self):
         code, payload = self.run_main(
-            ["release", "ip", "192.168.20.50", "--units",
+            ["release", "ip", "192.168.200.50", "--units",
              '["gateway", "bogus", "gateway"]'])
         self.assertEqual(code, 1)
         self.assertEqual(payload["status"], "failed")
@@ -586,13 +586,13 @@ class TestUnitIf(IpExecutorTest):
     def test_bad_arguments_fail_with_units_reported_false(self):
         cases = (
             ["ban", "ip", "junk", "3600", "--units", '["gateway"]'],
-            ["ban", "ip", "192.168.20.50", "0", "--units",
+            ["ban", "ip", "192.168.200.50", "0", "--units",
              '["gateway"]'],
-            ["ban", "ip", "192.168.20.50", "-5", "--units",
+            ["ban", "ip", "192.168.200.50", "-5", "--units",
              '["gateway"]'],
-            ["ban", "ip", "192.168.20.50", "3_600", "--units",
+            ["ban", "ip", "192.168.200.50", "3_600", "--units",
              '["gateway"]'],
-            ["ban", "ip", "192.168.20.50", "604801", "--units",
+            ["ban", "ip", "192.168.200.50", "604801", "--units",
              '["gateway"]'],
             ["ban", "host", "example", "3600", "--units",
              '["gateway", "bogus"]'],
@@ -609,7 +609,7 @@ class TestUnitIf(IpExecutorTest):
         for op, ttl in (("ban", 3600), ("release", None)):
             runner = FakeRunner()
             code, payload, _ = self.run_local(
-                op, "192.168.20.50", ttl, runner=runner,
+                op, "192.168.200.50", ttl, runner=runner,
                 units=["bogus", "also-bogus"])
             self.assertEqual(code, 1, op)
             self.assertEqual(payload["status"], "failed", op)
@@ -622,7 +622,7 @@ class TestUnitIf(IpExecutorTest):
     def test_unknown_unit_alongside_gateway_is_partial(self):
         runner = FakeRunner()
         code, payload, _ = self.run_local(
-            "ban", "192.168.20.50", 3600, runner=runner,
+            "ban", "192.168.200.50", 3600, runner=runner,
             units=["bogus", "gateway"])
         self.assertEqual(code, 1)
         self.assertEqual(payload["status"], "partial")
@@ -632,7 +632,7 @@ class TestUnitIf(IpExecutorTest):
         self.assertTrue(runner.scripts())  # gateway really executed
         runner = FakeRunner()
         code, payload, _ = self.run_local(
-            "release", "192.168.20.50", runner=runner,
+            "release", "192.168.200.50", runner=runner,
             units=["gateway", "bogus"])
         self.assertEqual(code, 1)
         self.assertEqual(payload["status"], "partial")
@@ -679,7 +679,7 @@ class TestUnitIf(IpExecutorTest):
         self.assertEqual(code, 3)
         self.assertEqual(payload["status"], "not_applicable")
         code, payload = self.run_main(
-            ["release", "ip", "192.168.20.50", "--units", '["bogus"]'])
+            ["release", "ip", "192.168.200.50", "--units", '["bogus"]'])
         self.assertEqual(code, 1)
         self.assertEqual(payload["status"], "failed")
         self.assertEqual(payload["results"],
@@ -693,7 +693,7 @@ class TestUnitIf(IpExecutorTest):
         self.assertEqual(payload["status"], "unknown")
         self.assertEqual(payload["units"],
                          [{"unit": "gateway", "success": False}])
-        code, payload, _ = self.run_local("ban", "192.168.20.50",
+        code, payload, _ = self.run_local("ban", "192.168.200.50",
                                           3600, runner=runner)
         self.assertEqual(code, 1)
         self.assertEqual(payload["status"], "failed")
@@ -736,10 +736,10 @@ class TestSshMode(IpExecutorTest):
     def test_forwards_argv_verbatim_including_units(self):
         # A hostile unknown unit id must arrive as data, not shell.
         units = ["gateway", "x; rm -rf / $(id) 'quoted'"]
-        argv = ["ban", "ip", "192.168.20.50", "3600", "--units",
+        argv = ["ban", "ip", "192.168.200.50", "3600", "--units",
                 json.dumps(units)]
         verdict = {"status": "partial", "op": "ban",
-                   "target_type": "ip", "target": "192.168.20.50",
+                   "target_type": "ip", "target": "192.168.200.50",
                    "results": [{"unit": "gateway", "success": True},
                                {"unit": units[1], "success": False}]}
         code, payload = self.run_ssh(
@@ -756,7 +756,7 @@ class TestSshMode(IpExecutorTest):
     def test_check_forwarded_and_verdict_passed_through(self):
         verdict = {"status": "ok", "op": "check", "units": [
             {"unit": "gateway", "success": True, "targets": [
-                {"type": "ip", "value": "192.168.20.50",
+                {"type": "ip", "value": "192.168.200.50",
                  "expires_at": NOW + 3600}]}]}
         code, payload = self.run_ssh(
             ["check"], self.fake_run(0, json.dumps(verdict) + "\n"))
@@ -766,7 +766,7 @@ class TestSshMode(IpExecutorTest):
                          ["check"])
 
     def test_transport_failure_is_unit_if_shaped(self):
-        argv = ["ban", "ip", "192.168.20.50", "3600", "--units",
+        argv = ["ban", "ip", "192.168.200.50", "3600", "--units",
                 '["gateway", "bogus"]']
         code, payload = self.run_ssh(
             argv, self.fake_run(255, "", "Permission denied"))
@@ -790,7 +790,7 @@ class TestSshMode(IpExecutorTest):
         self.assertEqual(payload["status"], "unknown")
         os.environ["ACTIVEBAN_TARGET_CONF"] = "/nonexistent/fw.conf"
         code, payload = self.run_ssh(
-            ["release", "ip", "192.168.20.50", "--units",
+            ["release", "ip", "192.168.200.50", "--units",
              '["gateway"]'], self.fake_run())
         self.assertEqual(code, 1)
         self.assertEqual(payload["status"], "failed")
@@ -799,16 +799,16 @@ class TestSshMode(IpExecutorTest):
         self.assertEqual(self.ssh_calls, [])  # never attempted
 
     def test_unusable_gateway_verdict_is_not_passed_on(self):
-        argv = ["ban", "ip", "192.168.20.50", "3600", "--units",
+        argv = ["ban", "ip", "192.168.200.50", "3600", "--units",
                 '["gateway"]']
         for stdout in ("", "garbage\n",
                        # old pre-Unit-IF shape must not pass
                        '{"status": "ok", "op": "ban", '
-                       '"target": "192.168.20.50"}\n',
+                       '"target": "192.168.200.50"}\n',
                        # status/results inconsistency
                        '{"status": "ok", "op": "ban", '
                        '"target_type": "ip", '
-                       '"target": "192.168.20.50", "results": '
+                       '"target": "192.168.200.50", "results": '
                        '[{"unit": "gateway", "success": false}]}\n'):
             code, payload = self.run_ssh(argv,
                                          self.fake_run(0, stdout))
@@ -820,10 +820,10 @@ class TestSshMode(IpExecutorTest):
 
     def test_ssh_rc_must_agree_with_json_verdict(self):
         # R89: ok JSON with a non-zero ssh rc is not a success.
-        argv = ["ban", "ip", "192.168.20.50", "3600", "--units",
+        argv = ["ban", "ip", "192.168.200.50", "3600", "--units",
                 '["gateway"]']
         verdict = {"status": "ok", "op": "ban", "target_type": "ip",
-                   "target": "192.168.20.50",
+                   "target": "192.168.200.50",
                    "results": [{"unit": "gateway", "success": True}]}
         for rc in (255, 1):
             code, payload = self.run_ssh(
@@ -847,7 +847,7 @@ class TestSshMode(IpExecutorTest):
 
     def test_ssh_original_command_new_form_only(self):
         os.environ["ACTIVEBAN_DRY_RUN"] = "1"
-        argv = ["ban", "ip", "192.168.20.50", "3600", "--units",
+        argv = ["ban", "ip", "192.168.200.50", "3600", "--units",
                 '["gateway"]']
         os.environ["SSH_ORIGINAL_COMMAND"] = " ".join(
             shlex.quote(a) for a in argv)
@@ -859,7 +859,7 @@ class TestSshMode(IpExecutorTest):
         self.assertTrue(payload["dry_run"])
         # Old form and unparseable commands are refused, not run.
         os.environ["SSH_ORIGINAL_COMMAND"] = \
-            "ban ip 192.168.20.50 3600"
+            "ban ip 192.168.200.50 3600"
         code, payload = self.run_main([])
         self.assertEqual(code, 1)
         self.assertEqual(payload["status"], "failed")

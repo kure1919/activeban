@@ -6,7 +6,7 @@ kure1919/drift2alert resolver.py at commit 8e5f7c9
 ("router neighbor history retention (R45)", 2026-12-09).
 
 Why vendored: activeban and drift2alert are separate repositories and
-must run independently (metis vs nemesis), but IP->MAC identification
+must run independently (detector host vs daemon host), but IP->MAC identification
 must not diverge between detection and enforcement (implementation
 review R02). The long-term plan is to extract this into a shared
 everytrust-resolver repository pinned by full commit hash from both
@@ -41,7 +41,7 @@ _MAC_RE = re.compile(r"^[0-9a-f]{2}(:[0-9a-f]{2}){5}$")
 # パケットで確認した結果ではなく、古い対応が残り得る。新しい同定手段は
 # 既存手段で解決できない端末を補完するためにあり、既存の正しい同定を
 # 上書きしない（R29）ため、DHCP リースより後ろに置く。
-# router_neighbor はルーター（maia）の ARP/NDP テーブル由来。L3 越し
+# router_neighbor はルーター（ゲートウェイ）の ARP/NDP テーブル由来。L3 越し
 # （VLAN 分割後）の IPv6 動的アドレス（SLAAC / プライバシーアドレス）は
 # DHCP リースにも FTL（同一セグメント限定）にも載らないため、これが
 # 唯一の同定源になる（R38）。実トラフィックで確認された対応なので

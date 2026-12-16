@@ -33,7 +33,7 @@ def make_daemon(tmp, extra=None):
     activeban.NOTE_PATH = os.path.join(tmp, "no-note.txt")
     neigh = os.path.join(tmp, "neigh.txt")
     with open(neigh, "w") as f:
-        f.write("192.168.20.50 dev br-lan.20 lladdr "
+        f.write("192.168.200.50 dev br-lan.200 lladdr "
                 "aa:bb:cc:dd:ee:50 REACHABLE\n")
     policy = {
         "lang": "en", "cooldown_hours": 24, "flap_threshold": 2,
@@ -51,10 +51,10 @@ def make_daemon(tmp, extra=None):
         },
         "collector": {
             "neigh_path": neigh,
-            "interfaces": {"br-lan.20": ["192.168.20.0/24"]},
+            "interfaces": {"br-lan.200": ["192.168.200.0/24"]},
             "freshness_seconds": 900,
-            "allowed_cidrs": ["192.168.20.0/24"],
-            "static_protected_ips": ["192.168.20.1"],
+            "allowed_cidrs": ["192.168.200.0/24"],
+            "static_protected_ips": ["192.168.200.1"],
         },
     }
     if extra:
@@ -69,7 +69,7 @@ def log_text(tmp):
         return ""
 
 
-def report_ip(d, ip="192.168.20.100", **kw):
+def report_ip(d, ip="192.168.200.100", **kw):
     msg = {"cmd": "report", "ip": ip, "trigger": "behavior",
            "reason": "x", "ttl": 3600}
     msg.update(kw)
@@ -204,7 +204,7 @@ with tempfile.TemporaryDirectory() as tmp:
               and d.state.data["provisional"])
     check("R98 direct llm release still refused (R34)",
           not d.handle("llm", {"cmd": "release",
-                               "ip": "192.168.20.100"})["ok"])
+                               "ip": "192.168.200.100"})["ok"])
     res = d.handle("llm", verdict_msg(rec))
     check("R98 release removes provisional only",
           res["ok"] and not d.state.data["provisional"])
@@ -216,7 +216,7 @@ with tempfile.TemporaryDirectory() as tmp:
 # --- R98 human / expired / holds ---
 with tempfile.TemporaryDirectory() as tmp:
     d = make_daemon(tmp)
-    res = d.handle("human", {"cmd": "ban", "ip": "192.168.20.100",
+    res = d.handle("human", {"cmd": "ban", "ip": "192.168.200.100",
                              "ttl": 3600, "reason": "h"})
     check("R98 human provisional setup", res["ok"])
     rec = prov_rec(d)
@@ -247,7 +247,7 @@ with tempfile.TemporaryDirectory() as tmp:
           == "reports_truncated" and d.state.data["provisional"])
 with tempfile.TemporaryDirectory() as tmp:
     d = make_daemon(tmp)
-    d.handle("machine", {"cmd": "report", "ip": "192.168.20.100",
+    d.handle("machine", {"cmd": "report", "ip": "192.168.200.100",
                          "trigger": "behavior", "ttl": 3600},
              detector_id="unregistered-detector")
     rec = prov_rec(d)
@@ -263,13 +263,13 @@ with tempfile.TemporaryDirectory() as tmp:
     rec = prov_rec(d)
     data = d._candidate()
     data["bans"][MAC] = {"nft-wan": {
-        "mac": MAC, "executor": "nft-wan", "ip": "192.168.20.100",
+        "mac": MAC, "executor": "nft-wan", "ip": "192.168.200.100",
         "origin": "machine", "reason": "x", "trigger": "behavior",
         "trigger_class": "normal", "banned_at": int(time.time()),
         "expires_at": int(time.time()) + 3600, "verified": None,
         "evidence": {}, "reports": [], "reports_truncated": False,
         "req": "otherreq", "gen": 1,
-        "targets": [{"type": "ip", "value": "192.168.20.100"}]}}
+        "targets": [{"type": "ip", "value": "192.168.200.100"}]}}
     d._commit(data)
     res = d.handle("llm", verdict_msg(rec))
     check("R98 release leaves other Desired for same IP",
@@ -298,7 +298,7 @@ with tempfile.TemporaryDirectory() as tmp:
     report_ip(d)
     rec = copy.deepcopy(prov_rec(d))
     with open(os.path.join(tmp, "neigh.txt"), "w") as f:
-        f.write("192.168.20.100 dev br-lan.20 lladdr "
+        f.write("192.168.200.100 dev br-lan.200 lladdr "
                 "aa:bb:cc:dd:ee:10 REACHABLE\n")
     d.tick()
     check("R98 merge setup", not d.state.data["provisional"]

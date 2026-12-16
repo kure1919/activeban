@@ -2,10 +2,10 @@
 # activeban executor: nft-wan (IP forward drop on the gateway).
 #
 # UNVERIFIED ON REAL HARDWARE. This script has not been run against a
-# live maia/electra (OpenWrt) yet: nft syntax, chain priority vs fw4,
+# live gateway/AP pair (OpenWrt) yet: nft syntax, chain priority vs fw4,
 # flowtable/HW offload interaction, NAT/NAT66 address matching,
 # element timeout update behaviour, and the exact nft JSON schema
-# (set elem val/expires fields, rule expr shape) all need the electra
+# (set elem val/expires fields, rule expr shape) all need the second-AP
 # bench first. Use ACTIVEBAN_DRY_RUN=1 to see the nft commands it
 # would run (dry run simulates a missing table and empty sets so the
 # full structure-check / rebuild / operation sequence is visible).

@@ -102,7 +102,7 @@
 # PARSES the file for those keys only; it never executes it:
 #   PIHOLE_INSTANCES space-separated name=base-URL pairs for every
 #                    Pi-hole instance, e.g.
-#                    "asteria=https://192.168.50.6:8443 leto=https://192.168.50.5:8443"
+#                    "pihole-a=https://192.168.150.6:8443 pihole-b=https://192.168.150.5:8443"
 #                    The name is the stable unit id (letters, digits,
 #                    "_", ".", "-"); keep it when the URL changes,
 #                    and use a new name for a different server.

@@ -690,7 +690,7 @@ def _norm_ip(text):
 
 
 class Collector:
-    """maia の neighbor / DHCP lease スナップショットを読む（読み取り専用）。
+    """ゲートウェイの neighbor / DHCP lease スナップショットを読む（読み取り専用）。
 
     ファイルは外部コレクタ（collector/activeban-collect.sh）が
     forced-command SSH で取得して原子的に置く。mtime が取得成功時刻

@@ -40,7 +40,7 @@ def make_daemon(tmp, extra_policy=None):
     neigh_path = os.path.join(tmp, "router_neigh.txt")
     if not os.path.exists(neigh_path):
         with open(neigh_path, "w") as f:
-            f.write("192.168.20.50 dev br-lan.20 lladdr "
+            f.write("192.168.200.50 dev br-lan.200 lladdr "
                     "aa:bb:cc:dd:ee:10 REACHABLE\n")
     policy = {
         "lang": "en", "cooldown_hours": 24, "flap_threshold": 99,
@@ -58,10 +58,10 @@ def make_daemon(tmp, extra_policy=None):
         },
         "collector": {
             "neigh_path": neigh_path,
-            "interfaces": {"br-lan.20": ["192.168.20.0/24"]},
+            "interfaces": {"br-lan.200": ["192.168.200.0/24"]},
             "freshness_seconds": 900,
-            "allowed_cidrs": ["192.168.20.0/24"],
-            "static_protected_ips": ["192.168.20.1"],
+            "allowed_cidrs": ["192.168.200.0/24"],
+            "static_protected_ips": ["192.168.200.1"],
         },
     }
     if extra_policy:

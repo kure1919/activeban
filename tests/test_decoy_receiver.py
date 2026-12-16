@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""nemesis-side decoy SSH receiver validation (S05/M21)."""
+"""daemon-side decoy SSH receiver validation (S05/M21)."""
 import importlib.util
 import json
 import sys
@@ -16,8 +16,8 @@ _spec.loader.exec_module(rx)
 
 
 def evidence(**over):
-    ev = {"source_ip": "192.168.20.100",
-          "destination_ip": "192.168.20.10",
+    ev = {"source_ip": "192.168.200.100",
+          "destination_ip": "192.168.200.10",
           "interface": "wlan0", "protocol": "tcp",
           "first_seen": 1700000000, "last_seen": 1700000010,
           "destination_ports": [22, 80],
@@ -30,7 +30,7 @@ def evidence(**over):
 
 
 def event(**over):
-    ev = {"ip": "192.168.20.100", "report_id": "evt-1",
+    ev = {"ip": "192.168.200.100", "report_id": "evt-1",
           "evidence": evidence()}
     ev.update(over)
     return json.dumps(ev).encode()
@@ -56,9 +56,9 @@ class ReceiverTest(unittest.TestCase):
 
     def test_out_of_scope_and_mismatch_rejected(self):
         with self.assertRaises(ValueError):
-            rx.validate(event(ip="192.168.50.14"))
+            rx.validate(event(ip="192.168.150.14"))
         bad = json.loads(event())
-        bad["evidence"]["destination_ip"] = "192.168.10.10"
+        bad["evidence"]["destination_ip"] = "192.168.100.10"
         with self.assertRaises(ValueError):
             rx.validate(json.dumps(bad).encode())
 
@@ -92,8 +92,8 @@ class ReceiverTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             rx.validate(json.dumps(obj).encode())
         # gateway / network / broadcast / decoy sources
-        for ip in ("192.168.20.1", "192.168.20.0",
-                   "192.168.20.255", "192.168.20.10"):
+        for ip in ("192.168.200.1", "192.168.200.0",
+                   "192.168.200.255", "192.168.200.10"):
             with self.assertRaises(ValueError, msg=ip):
                 rx.validate(event(
                     ip=ip, evidence=evidence(source_ip=ip)))

@@ -35,7 +35,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 EXECUTOR = os.path.join(HERE, "..", "activeban-pihole")
 MAC = "AA:BB:CC:DD:EE:01"
 OTHER_MAC = "AA:BB:CC:DD:EE:02"
-IP_TARGET = "192.168.20.216"
+IP_TARGET = "192.168.200.216"
 PASSWORD = "test-password"
 GROUP = "activeban-banned"
 UNKNOWN_UNIT = "no-such-unit"
@@ -955,7 +955,7 @@ def test_ip_enabled_ban_release_and_check():
 def test_ip_bad_values_rejected():
     ctx = Ctx(ip_targets=True)
     try:
-        for bad in ("192.168.20.0/24", "not-an-ip", "127.0.0.1",
+        for bad in ("192.168.200.0/24", "not-an-ip", "127.0.0.1",
                     "169.254.1.1"):
             rc, payload, _o, _e = ctx.ban(target_type="ip",
                                           target=bad)

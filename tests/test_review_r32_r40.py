@@ -56,7 +56,7 @@ print(json.dumps({"status": "ok", "op": op, "target_type": ttype,
 MAC = "AA:BB:CC:DD:EE:10"
 MAC2 = "AA:BB:CC:DD:EE:11"
 PROTECTED = "AA:BB:CC:DD:EE:99"
-NEIGH = ("192.168.20.50 dev br-lan.20 lladdr aa:bb:cc:dd:ee:10 "
+NEIGH = ("192.168.200.50 dev br-lan.200 lladdr aa:bb:cc:dd:ee:10 "
          "REACHABLE\n")
 passed = failed = 0
 
@@ -93,10 +93,10 @@ def make_daemon(tmp, neigh=None, lease=None, extra_policy=None,
     if collector is None:
         collector = {
             "neigh_path": os.path.join(tmp, "router_neigh.txt"),
-            "interfaces": {"br-lan.20": ["192.168.20.0/24"]},
+            "interfaces": {"br-lan.200": ["192.168.200.0/24"]},
             "freshness_seconds": 900,
-            "allowed_cidrs": ["192.168.20.0/24"],
-            "static_protected_ips": ["192.168.20.1"],
+            "allowed_cidrs": ["192.168.200.0/24"],
+            "static_protected_ips": ["192.168.200.1"],
         }
     policy = {
         "lang": "en", "cooldown_hours": 24, "flap_threshold": 2,
@@ -355,16 +355,16 @@ with tempfile.TemporaryDirectory() as tmp:
     # provisional ban
     expire_cooldown(d)
     res = d.handle("machine",
-                   {"cmd": "report", "ip": "192.168.20.100",
+                   {"cmd": "report", "ip": "192.168.200.100",
                     "trigger": "behavior", "reason": "x", "ttl": 3600},
                    detector_id="det-a")
     check("R34 provisional: llm direct release by ip refused",
           res["ok"] and res.get("provisional")
           and not d.handle("llm", {"cmd": "release",
-                                   "ip": "192.168.20.100"})["ok"]
+                                   "ip": "192.168.200.100"})["ok"]
           and len(d.state.data["provisional"]) == 1
           and d.handle("human", {"cmd": "release",
-                                 "ip": "192.168.20.100"})["ok"]
+                                 "ip": "192.168.200.100"})["ok"]
           and not d.state.data["provisional"])
 
 # --- R37: prompt load failures hold, other detectors continue ---
@@ -407,7 +407,7 @@ with tempfile.TemporaryDirectory() as tmp:
 with tempfile.TemporaryDirectory() as tmp:
     d = make_daemon(tmp, neigh=NEIGH)
     d.handle("machine",
-             report(ip="192.168.20.50",
+             report(ip="192.168.200.50",
                     executors=["pihole", "nft-wan"],
                     evidence={"n": 1}),
              detector_id="det-a")
@@ -422,7 +422,7 @@ with tempfile.TemporaryDirectory() as tmp:
 with tempfile.TemporaryDirectory() as tmp:
     d = make_daemon(tmp, neigh=NEIGH)
     d.handle("machine",
-             report(ip="192.168.20.50",
+             report(ip="192.168.200.50",
                     executors=["pihole", "nft-wan"],
                     evidence={"n": 0}, reason="base"),
              detector_id="det-a")
@@ -431,7 +431,7 @@ with tempfile.TemporaryDirectory() as tmp:
                     reason="benign-a"),
              detector_id="det-a")
     d.handle("machine",
-             report(ip="192.168.20.50", executors=["nft-wan"],
+             report(ip="192.168.200.50", executors=["nft-wan"],
                     evidence={"kind": "b"}, reason="suspicious-b"),
              detector_id="det-a")
     cmds = d.state.data["bans"][MAC]
@@ -462,13 +462,13 @@ with tempfile.TemporaryDirectory() as tmp:
     collector = {
         "neigh_path": os.path.join(tmp, "router_neigh.txt"),
         "lease_path": os.path.join(tmp, "dhcp.leases"),
-        "interfaces": {"br-lan.20": ["192.168.20.0/24"]},
+        "interfaces": {"br-lan.200": ["192.168.200.0/24"]},
         "freshness_seconds": 900,
-        "allowed_cidrs": ["192.168.20.0/24"],
-        "static_protected_ips": ["192.168.20.1"],
+        "allowed_cidrs": ["192.168.200.0/24"],
+        "static_protected_ips": ["192.168.200.1"],
     }
     base = int(time.time())
-    lease = "%d aa:bb:cc:dd:ee:11 192.168.20.51 host *\n" % (base + 7200)
+    lease = "%d aa:bb:cc:dd:ee:11 192.168.200.51 host *\n" % (base + 7200)
     d = make_daemon(tmp, neigh=NEIGH, lease=lease,
                     collector=collector,
                     extra_policy={"ident_interval_seconds": 100000})
@@ -480,8 +480,8 @@ with tempfile.TemporaryDirectory() as tmp:
           snap["protection_ready"] is False
           and snap["sources"]["lease"]["valid"] is False
           and snap["sources"]["neigh"]["valid"] is True
-          and snap["fresh"].get("192.168.20.50") == MAC
-          and "192.168.20.51" not in snap["fresh"])
+          and snap["fresh"].get("192.168.200.50") == MAC
+          and "192.168.200.51" not in snap["fresh"])
     neigh_mtime = os.stat(collector["neigh_path"]).st_mtime_ns
     orig_now = activeban.now
     activeban.now = lambda: base + 1000  # neighbor freshness expires
@@ -500,16 +500,16 @@ with tempfile.TemporaryDirectory() as tmp:
     collector = {
         "lease_path": os.path.join(tmp, "dhcp.leases"),
         "freshness_seconds": 900,
-        "allowed_cidrs": ["192.168.20.0/24"],
-        "static_protected_ips": ["192.168.20.1"],
+        "allowed_cidrs": ["192.168.200.0/24"],
+        "static_protected_ips": ["192.168.200.1"],
     }
     base = int(time.time())
-    lease = "%d aa:bb:cc:dd:ee:10 192.168.20.50 host *\n" % (base + 100)
+    lease = "%d aa:bb:cc:dd:ee:10 192.168.200.50 host *\n" % (base + 100)
     d = make_daemon(tmp, lease=lease, collector=collector,
                     extra_policy={"ident_interval_seconds": 100000})
     snap = d._ident()
     check("R35 lease valid before expiry",
-          snap["fresh"].get("192.168.20.50") == MAC
+          snap["fresh"].get("192.168.200.50") == MAC
           and snap["protection_ready"] is True)
     lease_mtime = os.stat(collector["lease_path"]).st_mtime_ns
     orig_now = activeban.now
@@ -528,7 +528,7 @@ with tempfile.TemporaryDirectory() as tmp:
 with tempfile.TemporaryDirectory() as tmp:
     d = make_daemon(tmp, neigh=NEIGH)
     d.handle("machine",
-             report(ip="192.168.20.50", executors=["nft-wan"]),
+             report(ip="192.168.200.50", executors=["nft-wan"]),
              detector_id="det-a")
     with open(os.path.join(tmp, "router_neigh.txt"), "w") as f:
         f.write("")
@@ -536,8 +536,8 @@ with tempfile.TemporaryDirectory() as tmp:
     targets = d.state.data["bans"][MAC]["nft-wan"]["targets"]
     res = d.reconcile_once()
     check("R35 observation loss alone does not delete target",
-          targets == [{"type": "ip", "value": "192.168.20.50"}]
-          and "ip:192.168.20.50" in fake_targets(tmp, "nft-wan")
+          targets == [{"type": "ip", "value": "192.168.200.50"}]
+          and "ip:192.168.200.50" in fake_targets(tmp, "nft-wan")
           and res["nft-wan"]["confirmed"] is True)
 
 # --- R36: stale plan during reconciliation -> confirmed=false ---
@@ -665,7 +665,7 @@ with tempfile.TemporaryDirectory() as tmp:
 with tempfile.TemporaryDirectory() as tmp:
     d = make_daemon(tmp, neigh=NEIGH)
     d.handle("machine",
-             report(ip="192.168.20.50", executors=["nft-wan"]),
+             report(ip="192.168.200.50", executors=["nft-wan"]),
              detector_id="det-a")
     d.handle("machine", report(mac=MAC2), detector_id="det-a")
     with d.state.lock:
@@ -674,7 +674,7 @@ with tempfile.TemporaryDirectory() as tmp:
             int(time.time()) - 1
         d._commit(cand)
     with open(os.path.join(tmp, "router_neigh.txt"), "w") as f:
-        f.write(NEIGH + "192.168.20.51 dev br-lan.20 lladdr "
+        f.write(NEIGH + "192.168.200.51 dev br-lan.200 lladdr "
                 "aa:bb:cc:dd:ee:10 REACHABLE\n")
     orig_save = activeban.State.save_data
     calls = []
@@ -697,15 +697,15 @@ with tempfile.TemporaryDirectory() as tmp:
                    d.state.data["bans"][MAC]["nft-wan"]["targets"]}
     check("R33 tick mid commit-unknown aborts later changes",
           len(calls) == 1 and d._halted
-          and disk_targets == {"192.168.20.50", "192.168.20.51"}
-          and mem_targets == {"192.168.20.50"}
+          and disk_targets == {"192.168.200.50", "192.168.200.51"}
+          and mem_targets == {"192.168.200.50"}
           and MAC2 in disk["bans"] and MAC2 in d.state.data["bans"])
     d.tick()
     mem_targets = {t["value"] for t in
                    d.state.data["bans"][MAC]["nft-wan"]["targets"]}
     check("R33 next tick reloads confirmed state and resumes",
           not d._halted and MAC2 not in d.state.data["bans"]
-          and mem_targets == {"192.168.20.50", "192.168.20.51"})
+          and mem_targets == {"192.168.200.50", "192.168.200.51"})
 
 with tempfile.TemporaryDirectory() as tmp:
     d = make_daemon(tmp, neigh=NEIGH)

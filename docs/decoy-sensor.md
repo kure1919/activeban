@@ -7,7 +7,7 @@ KEEP, human judgement always wins). The sensor itself lives in the
 drift2alert repository (`decoy_sensor.py`, independent systemd
 service, enabled per host via `enabled_sensors`).
 
-## nemesis-side deployment (not yet deployed)
+## daemon-side deployment (not yet deployed)
 
 1. Create the `qsensor` user; add it to the `activeban` socket group.
 2. Policy (`/etc/activeban/policy.json` **and** the clone-side copy —
@@ -36,7 +36,7 @@ service, enabled per host via `enabled_sensors`).
    ```
 
    `restrict` disables PTY/port/agent/X11 forwarding. The receiver
-   validates stdin JSON (source in VLAN 10/20, destination is that
+   validates stdin JSON (source in the client/IoT VLANs, destination is that
    VLAN's decoy .10, evidence key whitelist, size cap) and rebuilds
    the report with server-side fixed trigger `decoy` and TTL.
    Caller-chosen mac/executors/trigger/ttl are rejected.
@@ -45,8 +45,8 @@ service, enabled per host via `enabled_sensors`).
    and register it in llm.json `detector_prompts` under `decoy`
    (both /etc and clone copies). A missing/empty prompt holds
    automatic LLM release, as with every detector.
-6. Router firewall: allow sensor IP -> nemesis:22 only. Maintenance
-   SSH to the sensor is from the notebook 192.168.50.8 (management
+6. Router firewall: allow sensor IP -> daemon-host:22 only. Maintenance
+   SSH to the sensor is from the notebook 192.168.150.8 (management
    SSID) only; contact from the human SSID can self-ban.
 
 ## Correlation semantics (daemon)

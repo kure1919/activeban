@@ -262,7 +262,7 @@ with tempfile.TemporaryDirectory() as tmp:
     notes = []
     d.talker.notify = notes.append
     res = d.handle("machine",
-                   {"cmd": "report", "ip": "192.168.20.100",
+                   {"cmd": "report", "ip": "192.168.200.100",
                     "trigger": "decoy", "reason": "decoy contact",
                     "ttl": 3600, "evidence": {}},
                    detector_id="decoy")

@@ -43,16 +43,16 @@
   "neigh_path": "/var/lib/activeban/router_neigh.txt",
   "lease_path": "/var/lib/activeban/dhcp.leases",
   "interfaces": {
-   "br-lan.20": [
-    "192.168.20.0/24"
+   "br-lan.200": [
+    "192.168.200.0/24"
    ]
   },
   "freshness_seconds": 900,
   "allowed_cidrs": [
-   "192.168.20.0/24"
+   "192.168.200.0/24"
   ],
   "static_protected_ips": [
-   "192.168.20.1"
+   "192.168.200.1"
   ]
  },
  "detectors": {

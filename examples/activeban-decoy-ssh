@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""nemesis-side SSH forced-command receiver for the decoy sensor (S05).
+"""daemon-side SSH forced-command receiver for the decoy sensor (S05).
 
 Install root-owned as /usr/local/sbin/activeban-decoy-ssh and reference it
 from qsensor's authorized_keys with restrict,command="...". The sensor
@@ -10,7 +10,7 @@ Unlike examples/activeban-report-ssh (which passes stdin through to
 `report --json-stdin`, including caller-chosen trigger/ttl/executors),
 this receiver validates and rebuilds the event server-side:
 trigger and TTL are fixed here, executors/mac are never accepted from
-the sensor, the source IP must be inside VLAN 10/20, and the evidence
+the sensor, the source IP must be inside the client/IoT VLANs, and the evidence
 destination must be that VLAN's decoy .10. A leaked sensor key can then
 only forge decoy REPORTs for in-scope addresses.
 """
@@ -26,8 +26,8 @@ FIXED_TTL = 21600
 ACTIVEBAN_CLI = "/usr/local/sbin/activeban.py"
 # source CIDR -> the only decoy destination valid for it
 SCOPES = {
-    ipaddress.ip_network("192.168.10.0/24"): "192.168.10.10",
-    ipaddress.ip_network("192.168.20.0/24"): "192.168.20.10",
+    ipaddress.ip_network("192.168.100.0/24"): "192.168.100.10",
+    ipaddress.ip_network("192.168.200.0/24"): "192.168.200.10",
 }
 EVIDENCE_KEYS = {"source_ip", "destination_ip", "interface",
                  "protocol", "first_seen", "last_seen",
@@ -35,9 +35,9 @@ EVIDENCE_KEYS = {"source_ip", "destination_ip", "interface",
                  "syn_count", "distinct_ports", "ports_truncated",
                  "connection_established"}
 # decoy destination -> the only receiving interface valid for it
-# (sensor faces: wlan0 = IoT VLAN 20, wlan1 = human VLAN 10)
-INTERFACE_BY_DECOY = {"192.168.20.10": "wlan0",
-                      "192.168.10.10": "wlan1"}
+# (sensor faces: wlan0 = IoT VLAN, wlan1 = client VLAN)
+INTERFACE_BY_DECOY = {"192.168.200.10": "wlan0",
+                      "192.168.100.10": "wlan1"}
 
 
 def _is_int(value):

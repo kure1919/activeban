@@ -1,5 +1,5 @@
 #!/bin/sh
-# activeban read-only collector (runs on the daemon host, e.g. nemesis).
+# activeban read-only collector (runs on the daemon host).
 #
 # Fetches the gateway's neighbor table and DHCP leases through SSH
 # forced commands and drops them atomically where the daemon's
@@ -14,7 +14,7 @@
 # are independent: one failing does not stop the other from being
 # installed; the script exits non-zero if any configured feed failed.
 #
-# Gateway side (maia), authorized_keys forced commands, one key per
+# Gateway side, authorized_keys forced commands, one key per
 # feed, separate from kick/nft keys:
 #   command="/usr/sbin/ip neigh show",no-pty,no-port-forwarding,... <neigh key>
 #   command="cat /tmp/dhcp.leases",no-pty,no-port-forwarding,... <lease key>

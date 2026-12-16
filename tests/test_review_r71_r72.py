@@ -38,7 +38,7 @@ def make_daemon(tmp):
     neigh_path = os.path.join(tmp, "router_neigh.txt")
     if not os.path.exists(neigh_path):
         with open(neigh_path, "w") as f:
-            f.write("192.168.20.50 dev br-lan.20 lladdr "
+            f.write("192.168.200.50 dev br-lan.200 lladdr "
                     "aa:bb:cc:dd:ee:10 REACHABLE\n")
     policy = {
         "lang": "en", "cooldown_hours": 24, "flap_threshold": 99,
@@ -56,10 +56,10 @@ def make_daemon(tmp):
         },
         "collector": {
             "neigh_path": neigh_path,
-            "interfaces": {"br-lan.20": ["192.168.20.0/24"]},
+            "interfaces": {"br-lan.200": ["192.168.200.0/24"]},
             "freshness_seconds": 900,
-            "allowed_cidrs": ["192.168.20.0/24"],
-            "static_protected_ips": ["192.168.20.1"],
+            "allowed_cidrs": ["192.168.200.0/24"],
+            "static_protected_ips": ["192.168.200.1"],
         },
     }
     return activeban.Daemon(policy)
@@ -95,7 +95,7 @@ def merged_daemon(tmp):
                  detector_id="drift2alert")
     assert d._incomplete_effective(d.state.data, MAC)
     assert rec(d, "pihole").get("observation_incomplete")
-    res = d.handle("machine", {"cmd": "report", "ip": "192.168.20.100",
+    res = d.handle("machine", {"cmd": "report", "ip": "192.168.200.100",
                                "trigger": "behavior", "reason": "x",
                                "ttl": 3600},
                    detector_id="drift2alert")
@@ -103,7 +103,7 @@ def merged_daemon(tmp):
     prov_expires = next(iter(
         d.state.data["provisional"].values()))["expires_at"]
     with open(os.path.join(tmp, "router_neigh.txt"), "a") as f:
-        f.write("192.168.20.100 dev br-lan.20 lladdr "
+        f.write("192.168.200.100 dev br-lan.200 lladdr "
                 "aa:bb:cc:dd:ee:40 REACHABLE\n")
     d.tick()
     assert not d.state.data["provisional"]

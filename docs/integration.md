@@ -857,8 +857,8 @@ test-class releases and TTL expiry do not increment the count (R40).
     "neigh_path": "/var/lib/activeban/router_neigh.txt",
     "lease_path": "/var/lib/activeban/dhcp.leases",
     "freshness_seconds": 900,
-    "allowed_cidrs": ["192.168.20.0/24"],
-    "static_protected_ips": ["192.168.20.1"]
+    "allowed_cidrs": ["192.168.200.0/24"],
+    "static_protected_ips": ["192.168.200.1"]
   }
 }
 ```

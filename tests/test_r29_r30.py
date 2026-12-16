@@ -69,7 +69,7 @@ print(json.dumps({"status": "ok", "op": op, "target_type": ttype,
 MAC = "AA:BB:CC:DD:EE:10"
 MAC2 = "AA:BB:CC:DD:EE:11"
 PROTECTED = "AA:BB:CC:DD:EE:99"
-NEIGH = ("192.168.20.50 dev br-lan.20 lladdr aa:bb:cc:dd:ee:10 "
+NEIGH = ("192.168.200.50 dev br-lan.200 lladdr aa:bb:cc:dd:ee:10 "
          "REACHABLE\n")
 passed = failed = 0
 
@@ -133,10 +133,10 @@ def make_daemon(tmp, neigh=None, extra_policy=None):
         },
         "collector": {
             "neigh_path": os.path.join(tmp, "router_neigh.txt"),
-            "interfaces": {"br-lan.20": ["192.168.20.0/24"]},
+            "interfaces": {"br-lan.200": ["192.168.200.0/24"]},
             "freshness_seconds": 900,
-            "allowed_cidrs": ["192.168.20.0/24"],
-            "static_protected_ips": ["192.168.20.1"],
+            "allowed_cidrs": ["192.168.200.0/24"],
+            "static_protected_ips": ["192.168.200.1"],
         },
     }
     if extra_policy:
@@ -252,7 +252,7 @@ with tempfile.TemporaryDirectory() as tmp:
 with tempfile.TemporaryDirectory() as tmp:
     d, _ = make_daemon(tmp, neigh=NEIGH)
     d.handle("machine",
-             report(ip="192.168.20.50", executors=["nft-wan"]),
+             report(ip="192.168.200.50", executors=["nft-wan"]),
              detector_id="det-a")
     d.protected.add(MAC)  # protection discovered before execution
     d.reconcile_once()
@@ -613,7 +613,7 @@ with tempfile.TemporaryDirectory() as tmp:
                      "trigger_class": "normal",
                      "reason": "old", "evidence": {"n": 1}}],
         "reports_truncated": False,
-        "mac": MAC, "executor": "pihole", "ip": "192.168.20.50",
+        "mac": MAC, "executor": "pihole", "ip": "192.168.200.50",
         "origin": "machine", "reason": "old", "trigger": "behavior",
         "trigger_class": "normal", "banned_at": int(time.time()),
         "expires_at": expires, "verified": None,
@@ -655,14 +655,14 @@ with tempfile.TemporaryDirectory() as tmp:
 with tempfile.TemporaryDirectory() as tmp:
     d, _ = make_daemon(tmp, neigh=NEIGH)
     res = d.handle("machine",
-                   {"cmd": "report", "ip": "192.168.20.100",
+                   {"cmd": "report", "ip": "192.168.200.100",
                     "trigger": "behavior", "reason": "x",
                     "ttl": 3600, "evidence": {"n": 1}},
                    detector_id="det-a")
     check("R30 provisional accepted with detector",
           res["ok"] and res.get("provisional"))
     with open(os.path.join(tmp, "router_neigh.txt"), "w") as f:
-        f.write(NEIGH + "192.168.20.100 dev br-lan.20 lladdr "
+        f.write(NEIGH + "192.168.200.100 dev br-lan.200 lladdr "
                 "aa:bb:cc:dd:ee:10 REACHABLE\n")
     d.tick()
     rec = d.state.data["bans"][MAC]["nft-wan"]

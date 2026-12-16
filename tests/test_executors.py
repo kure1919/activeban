@@ -147,11 +147,11 @@ def make_daemon(tmp, executors=None, extra_policy=None, neigh=None):
         "executors": executors,
         "collector": {
             "neigh_path": os.path.join(tmp, "router_neigh.txt"),
-            "interfaces": {"br-lan.20": ["192.168.20.0/24"],
-                           "br-lan.10": ["192.168.10.0/24"]},
+            "interfaces": {"br-lan.200": ["192.168.200.0/24"],
+                           "br-lan.100": ["192.168.100.0/24"]},
             "freshness_seconds": 900,
-            "allowed_cidrs": ["192.168.20.0/24", "192.168.10.0/24"],
-            "static_protected_ips": ["192.168.20.1"],
+            "allowed_cidrs": ["192.168.200.0/24", "192.168.100.0/24"],
+            "static_protected_ips": ["192.168.200.1"],
         },
     }
     if extra_policy:
@@ -334,20 +334,20 @@ with tempfile.TemporaryDirectory() as tmp:
           ("mac:" + MAC) in fake_targets(tmp, "pihole"))
 
 # --- provisional IP ban + merge (D02/D03) ---
-neigh = ("192.168.20.50 dev br-lan.20 lladdr aa:bb:cc:dd:ee:10 "
+neigh = ("192.168.200.50 dev br-lan.200 lladdr aa:bb:cc:dd:ee:10 "
          "REACHABLE\n")
 with tempfile.TemporaryDirectory() as tmp:
     d, _ = make_daemon(tmp, neigh=neigh)
-    res = d.handle("machine", {"cmd": "report", "ip": "192.168.20.100",
+    res = d.handle("machine", {"cmd": "report", "ip": "192.168.200.100",
                                "trigger": "behavior", "reason": "x",
                                "ttl": 3600})
     check("unknown IP provisional ban accepted",
           res["ok"] and res.get("provisional"))
     check("provisional target applied on nft-wan",
-          "ip:192.168.20.100" in fake_targets(tmp, "nft-wan"))
+          "ip:192.168.200.100" in fake_targets(tmp, "nft-wan"))
     check("protected static IP refused",
           not d.handle("machine",
-                       {"cmd": "report", "ip": "192.168.20.1",
+                       {"cmd": "report", "ip": "192.168.200.1",
                         "trigger": "behavior", "ttl": 3600})["ok"])
     check("outside allowed CIDR refused",
           not d.handle("machine",
@@ -355,7 +355,7 @@ with tempfile.TemporaryDirectory() as tmp:
                         "trigger": "behavior", "ttl": 3600})["ok"])
     # device appears in neighbor table -> merge into MAC command
     with open(os.path.join(tmp, "router_neigh.txt"), "w") as f:
-        f.write(neigh + "192.168.20.100 dev br-lan.20 lladdr "
+        f.write(neigh + "192.168.200.100 dev br-lan.200 lladdr "
                 "aa:bb:cc:dd:ee:10 REACHABLE\n")
     d.tick()
     check("provisional merged into MAC command",
@@ -365,7 +365,7 @@ with tempfile.TemporaryDirectory() as tmp:
 with tempfile.TemporaryDirectory() as tmp:
     # stale collector: no neigh file at all
     d, _ = make_daemon(tmp)
-    res = d.handle("machine", {"cmd": "report", "ip": "192.168.20.100",
+    res = d.handle("machine", {"cmd": "report", "ip": "192.168.200.100",
                                "trigger": "behavior", "ttl": 3600})
     check("stale collector stops new provisional bans", not res["ok"])
 
@@ -423,13 +423,13 @@ with tempfile.TemporaryDirectory() as tmp:
 # --- IP release does not hit another MAC (E07) ---
 with tempfile.TemporaryDirectory() as tmp:
     d, _ = make_daemon(tmp, neigh=neigh)
-    d.handle("machine", report(ip="192.168.20.50"))
+    d.handle("machine", report(ip="192.168.200.50"))
     check("nft-wan target from collector",
-          "ip:192.168.20.50" in fake_targets(tmp, "nft-wan"))
-    res = d.handle("human", {"cmd": "release", "ip": "192.168.20.50"})
+          "ip:192.168.200.50" in fake_targets(tmp, "nft-wan"))
+    res = d.handle("human", {"cmd": "release", "ip": "192.168.200.50"})
     check("ip release resolves via recorded targets",
           res["ok"] and MAC not in d.state.data["bans"])
-    res = d.handle("human", {"cmd": "release", "ip": "192.168.20.200"})
+    res = d.handle("human", {"cmd": "release", "ip": "192.168.200.200"})
     check("unknown ip release refused", not res["ok"])
 
 print("%d/%d passed" % (passed, passed + failed))
