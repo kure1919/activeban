@@ -19,6 +19,17 @@
 # (stable unit names, R92); the old PIHOLE_URLS form is rejected, so
 # rename it before starting the new daemon or Pi-hole checks fail
 # closed as unknown.
+# NOTE (breaking change): Pi-hole https is now TLS-verified by
+# default (OS trust store; PIHOLE_CACERT for a named CA). An
+# https://<IP>:8443 setup relying on Pi-hole's self-signed "pi.hole"
+# certificate with no PIHOLE_CACERT will fail verification (password
+# not sent, no fallback) until PIHOLE_CACERT is set with a URL host
+# the certificate covers, a publicly trusted certificate is
+# installed, or PIHOLE_TLS_VERIFY="off" is set explicitly to restore
+# the old unverified behaviour (warned on every run). Instance URLs
+# and the Nextcloud base_url (https only) are likewise validated at
+# configuration load; an invalid one is a configuration error and no
+# credential is sent.
 # Scheduling the collector (timer/cron + keys) is operator work; this script only installs the collector program.
 # Secret files (nextcloud.json / llm.json / openai.key) are installed only
 # when you place the real files next to this script; it never creates their

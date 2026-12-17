@@ -43,6 +43,7 @@ import sys
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 
@@ -214,13 +215,149 @@ class Log:
                 f.write(line + "\n")
 
 
+# ---------------- 認証情報を送る宛先 URL の検証 ----------------
+# Nextcloud 通知（このファイル）と Pi-hole executor
+# （fw.d/activeban-pihole）は別々に配備される単体スクリプトなので、
+# 同じ検証を両方に置く。設定読み込み時に検証し、不正なら設定エラー
+# として認証情報通信を一切実行しない。HTTP を許すかどうかは宛先
+# ごとの既存契約に従う: Nextcloud は HTTPS のみ（docs/integration.md
+# の契約）、Pi-hole は http/https 両方可（Docker の 8100/8443）。
+
+def _valid_url_host(host):
+    """ホスト名または IP リテラルとして有効か。単一ラベルの LAN 名
+    （"pihole"）と末尾ドット付き FQDN は可。アンダースコア等の
+    DNS ホスト名に使えない文字、空ラベル、先頭・末尾ハイフンは不可。
+    inet_aton 式の数値表記（2130706433、0x7f.1、127.1、999.1.1.1）は
+    解決側が別のアドレスとして読む恐れがあるためホスト名として
+    扱わない（正しい IPv4 リテラルは先に通る）。"""
+    if not host or len(host) > 253 or "%" in host:
+        return False
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        pass
+    if ":" in host:
+        return False
+    name = host[:-1] if host.endswith(".") else host
+    if not name or len(name) > 253:
+        return False
+    labels = name.split(".")
+    if all(re.fullmatch(r"0[xX][0-9A-Fa-f]+|[0-9]+", label)
+           for label in labels):
+        return False
+    for label in labels:
+        if not 1 <= len(label) <= 63 or label[0] == "-" \
+                or label[-1] == "-" \
+                or not all(c.isalnum() or c == "-" for c in label):
+            return False
+        try:
+            if len(label.encode("idna")) > 63:
+                return False
+        except UnicodeError:
+            return False
+    return True
+
+
+def validate_base_url(value, allowed_schemes):
+    """認証情報を送る base URL を検証し、正規化した URL を返す。
+    不正なら理由付き ValueError（値そのものは含めない: userinfo に
+    パスワードが混ざっていてもログへ漏らさないため）。
+    許可スキーム以外、ホスト無し、userinfo、クエリ/フラグメント、
+    空・範囲外ポート、空白/制御文字/バックスラッシュは設定エラー。
+    パス接頭辞（サブディレクトリ配備）は可。"""
+    if not isinstance(value, str) or not value:
+        raise ValueError("URL must be a non-empty string")
+    if any(ord(c) <= 0x20 or ord(c) == 0x7f for c in value) \
+            or "\\" in value:
+        raise ValueError(
+            "URL contains whitespace, a control character, "
+            "or a backslash")
+    try:
+        parts = urllib.parse.urlsplit(value)
+        host = parts.hostname
+        port = parts.port
+    except ValueError as exc:
+        raise ValueError("unparsable URL (%s)" % exc)
+    scheme = parts.scheme.lower()
+    if scheme not in allowed_schemes:
+        raise ValueError("URL scheme must be %s"
+                         % "/".join(sorted(allowed_schemes)))
+    if not parts.netloc or not host:
+        raise ValueError("URL has no host")
+    if parts.username is not None or parts.password is not None \
+            or "@" in parts.netloc:
+        raise ValueError("URL must not contain userinfo")
+    if not _valid_url_host(host):
+        raise ValueError(
+            "URL host is not a valid hostname or IP literal")
+    if port is not None and not 1 <= port <= 65535:
+        raise ValueError("URL port out of range")
+    # 空ポート "host:" や余分なコロン "host:443:80" を弾く
+    # （urlsplit は前者を port=None として通してしまう）。
+    if parts.netloc.startswith("["):
+        rest = parts.netloc[parts.netloc.index("]") + 1:]
+    elif ":" in parts.netloc:
+        rest = ":" + parts.netloc.split(":", 1)[1]
+    else:
+        rest = ""
+    if rest and not re.fullmatch(r":[0-9]+", rest):
+        raise ValueError("URL port is invalid")
+    if parts.query or parts.fragment:
+        raise ValueError(
+            "base URL must not contain a query or fragment")
+    if any(ord(c) > 0x7e for c in parts.path):
+        raise ValueError("URL path must be percent-encoded ASCII")
+    netloc = "[%s]" % host if ":" in host else host
+    if port is not None:
+        netloc += ":%d" % port
+    return urllib.parse.urlunsplit(
+        (scheme, netloc, parts.path.rstrip("/"), "", ""))
+
+
 # ---------------- Nextcloud Talk 通知（スプール付き） ----------------
+
+def load_nc_conf(log):
+    """nextcloud.json を読み込み時に検証する。ファイルが無ければ
+    通知無効（既存契約）。在るのに読めない・不正（https 以外の
+    base_url、ホスト無し等）なら設定エラーとして記録し、通知を
+    無効化する: 認証情報は送らず、通知はスプールに滞留する。
+    daemon 本体（バン執行）は止めない。"""
+    try:
+        with open(NC_CONF, encoding="utf-8") as f:
+            conf = json.load(f)
+    except FileNotFoundError:
+        return None
+    except (OSError, json.JSONDecodeError) as e:
+        log.write("talk_config_error",
+                  error=("cannot read %s: %s" % (NC_CONF, e))[:200])
+        return None
+    try:
+        if not isinstance(conf, dict):
+            raise ValueError("nextcloud config must be an object")
+        for key in ("base_url", "user", "password", "token"):
+            value = conf.get(key)
+            if not isinstance(value, str) or not value \
+                    or any(ord(c) <= 0x1f or ord(c) == 0x7f
+                           for c in value):
+                raise ValueError(
+                    "nextcloud config %s must be a non-empty string "
+                    "without control characters" % key)
+        # 既存契約は HTTPS のみ。http への格下げや file/ftp 等へ
+        # 認証情報を送らない。
+        base_url = validate_base_url(conf["base_url"], {"https"})
+    except ValueError as e:
+        log.write("talk_config_error", error=str(e)[:200])
+        return None
+    return {"base_url": base_url, "user": conf["user"],
+            "password": conf["password"], "token": conf["token"]}
+
 
 class Talker:
     def __init__(self, log, lang="en"):
         self.log = log
         self.msg = MESSAGES[pick_lang(lang)]
-        self.conf = load_json(NC_CONF, None)
+        self.conf = load_nc_conf(log)
         self.lock = threading.Lock()
         self._last_flush_try = 0
         self._last_fail_log = 0
@@ -240,8 +377,9 @@ class Talker:
         if not self.conf:
             return False
         text = text + self._note_suffix()
-        url = (self.conf["base_url"].rstrip("/") +
-               "/ocs/v2.php/apps/spreed/api/v1/chat/" + self.conf["token"])
+        url = (self.conf["base_url"] +
+               "/ocs/v2.php/apps/spreed/api/v1/chat/" +
+               urllib.parse.quote(self.conf["token"], safe=""))
         data = json.dumps({"message": text}).encode()
         req = urllib.request.Request(url, data=data, method="POST")
         import base64

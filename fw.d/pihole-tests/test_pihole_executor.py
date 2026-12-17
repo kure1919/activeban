@@ -18,12 +18,19 @@ membership, other-type clients kept out of targets, opt-in IP
 targets (not_applicable when disabled, release never gated), and
 R94 strict list-response validation (malformed groups/domains/
 clients replies make only that unit unobservable, never a
-successful empty set or a mistaken create/release success).
+successful empty set or a mistaken create/release success),
+instance-URL validation at configuration load (invalid scheme/
+host/userinfo is a configuration error and no credential is sent),
+and TLS verification (OS trust store by default, PIHOLE_CACERT for
+a named CA, PIHOLE_TLS_VERIFY=off only as an explicit warned
+opt-out, never an automatic fallback).
 
 Run: python3 test_pihole_executor.py   (exit 0 = all passed)
 """
 import json
 import os
+import shutil
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -81,6 +88,7 @@ class FakePihole:
     # -- HTTP plumbing ------------------------------------------------
     def start(self):
         fake = self
+        self.requests = 0    # HTTP requests actually received
 
         class Handler(BaseHTTPRequestHandler):
             def log_message(self, *args):
@@ -109,6 +117,7 @@ class FakePihole:
                 return self.headers.get("X-FTL-SID") in fake.sids
 
             def _handle(self, method):
+                fake.requests += 1
                 parsed = urllib.parse.urlparse(self.path)
                 path = parsed.path
                 for (m, prefix) in list(fake.fail):
@@ -234,6 +243,12 @@ class FakePihole:
             do_DELETE = lambda self: self._handle("DELETE")
 
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        tls_cert = getattr(self, "tls_cert", None)
+        if tls_cert:    # (certfile, keyfile): serve https instead
+            ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            ctx.load_cert_chain(tls_cert[0], tls_cert[1])
+            self.httpd.socket = ctx.wrap_socket(
+                self.httpd.socket, server_side=True)
         self.port = self.httpd.server_address[1]
         threading.Thread(target=self.httpd.serve_forever,
                          daemon=True).start()
@@ -247,7 +262,9 @@ class FakePihole:
 
     @property
     def url(self):
-        return "http://127.0.0.1:%d" % self.port
+        scheme = "https" if getattr(self, "tls_cert", None) \
+            else "http"
+        return "%s://127.0.0.1:%d" % (scheme, self.port)
 
 
 # ---------------------------------------------------------------- driver
@@ -1274,6 +1291,254 @@ def test_r94_release_malformed_is_not_a_success():
               rc == 0
               and all(f.client_entry(MAC) is None
                       for f in ctx.fakes), err)
+    finally:
+        ctx.close()
+
+
+# ------------------------------------------- URL validation and TLS
+def _set_conf(ctx, instances=None, extra=()):
+    ctx.write_conf(instances=instances)
+    if extra:
+        with open(ctx.conf, "a", encoding="utf-8") as fh:
+            for line in extra:
+                fh.write(line + "\n")
+
+
+def test_invalid_instance_url_is_configuration_error():
+    ctx = Ctx()
+    try:
+        fake_url = ctx.fakes[0].url     # http://127.0.0.1:<port>
+        hostport = fake_url.split("://", 1)[1]
+        # The first three point at the fake: a configuration error
+        # must mean the fake receives nothing (no credential sent).
+        bad_urls = [
+            "http://user:url-secret@%s" % hostport,   # userinfo
+            fake_url + "/?x=1",                       # query
+            fake_url + "/#frag",                      # fragment
+            "https://",                               # no host
+            "https:///path",
+            "https://:8443",
+            "file:///etc/passwd",
+            "ftp://127.0.0.1",
+            "//127.0.0.1",
+            "127.0.0.1",
+            "https://127.0.0.1:0",
+            "https://127.0.0.1:65536",
+            "https://127.0.0.1:",
+            "https://999.1.1.1",
+            "https://127.1",                          # inet_aton form
+            "https://2130706433",
+            "https://exa_mple.lan",
+            "https://bad..lan",
+            "https://-bad.lan",
+        ]
+        for bad in bad_urls:
+            before = [f.requests for f in ctx.fakes]
+            _set_conf(ctx, instances=[("a", bad)])
+            rc, payload, out, err = ctx.check()
+            check("bad instance url %r check rc=4 unknown" % bad,
+                  rc == 4 and payload["status"] == "unknown")
+            rc, payload, out, err = ctx.ban(units=["a"])
+            check("bad instance url %r ban rc=1 failed" % bad,
+                  rc == 1 and payload["status"] == "failed"
+                  and results_of(payload) == [("a", False)])
+            check("bad instance url %r: nothing sent/created" % bad,
+                  [f.requests for f in ctx.fakes] == before
+                  and all(f.client_entry(MAC) is None
+                          and f.group_id(GROUP) is None
+                          for f in ctx.fakes))
+            check("bad instance url %r: url secret not echoed" % bad,
+                  "url-secret" not in out and "url-secret" not in err)
+        # One bad instance poisons the whole configuration: the
+        # good unit is not operated either (no partial credential
+        # use under a broken config).
+        before = [f.requests for f in ctx.fakes]
+        _set_conf(ctx, instances=[("good", ctx.fakes[0].url),
+                                  ("bad", "https://")])
+        rc, payload, _o, _e = ctx.ban(units=["good", "bad"])
+        check("mixed good/bad instances: ban fails, good untouched",
+              rc == 1 and payload["status"] == "failed"
+              and [f.requests for f in ctx.fakes] == before
+              and ctx.fakes[0].client_entry(MAC) is None)
+    finally:
+        ctx.close()
+
+
+def _load_executor_module():
+    import importlib.machinery
+    loader = importlib.machinery.SourceFileLoader(
+        "activeban_pihole", EXECUTOR)
+    spec = importlib.util.spec_from_loader(loader.name, loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+def test_tls_context_modes_at_load():
+    # Pin the mode decision itself, independent of any server:
+    # default/system = verified, off = unverified, CA = verified.
+    module = _load_executor_module()
+    instances = {"a": "https://127.0.0.1:8443"}
+    ctx = module.tls_context({}, instances, "conf")
+    check("tls default: system store, verification on",
+          ctx.verify_mode == ssl.CERT_REQUIRED
+          and ctx.check_hostname)
+    ctx = module.tls_context({"PIHOLE_TLS_VERIFY": "system"},
+                             instances, "conf")
+    check("tls system: verification on",
+          ctx.verify_mode == ssl.CERT_REQUIRED
+          and ctx.check_hostname)
+    import contextlib
+    import io
+    stderr = io.StringIO()
+    with contextlib.redirect_stderr(stderr):
+        ctx = module.tls_context({"PIHOLE_TLS_VERIFY": "off"},
+                                 instances, "conf")
+    check("tls off: verification disabled, warning printed",
+          ctx.verify_mode == ssl.CERT_NONE
+          and not ctx.check_hostname
+          and "WARNING" in stderr.getvalue()
+          and "PIHOLE_TLS_VERIFY=off" in stderr.getvalue())
+    for label, conf in [
+            ("bogus mode", {"PIHOLE_TLS_VERIFY": "sometimes"}),
+            ("off+cacert", {"PIHOLE_TLS_VERIFY": "off",
+                            "PIHOLE_CACERT": "/etc/ssl/cert.pem"}),
+            ("system+cacert", {"PIHOLE_TLS_VERIFY": "system",
+                               "PIHOLE_CACERT": "/etc/ssl/cert.pem"}),
+            ("missing cacert",
+             {"PIHOLE_CACERT": "/nonexistent/pihole-ca.pem"})]:
+        try:
+            module.tls_context(conf, instances, "conf")
+            raised = False
+        except module.PiholeError:
+            raised = True
+        check("tls %s: configuration error at load" % label, raised)
+
+
+def _self_signed_cert(tmp):
+    """(cert, key) for 127.0.0.1 via openssl, or None to skip."""
+    if not shutil.which("openssl"):
+        return None
+    cert = os.path.join(tmp, "cert.pem")
+    key = os.path.join(tmp, "key.pem")
+    proc = subprocess.run(
+        ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+         "-keyout", key, "-out", cert, "-days", "1",
+         "-subj", "/CN=127.0.0.1",
+         "-addext", "subjectAltName=IP:127.0.0.1"],
+        capture_output=True, text=True, timeout=60)
+    if proc.returncode != 0:
+        return None
+    return cert, key
+
+
+def test_tls_https_verification_and_explicit_off():
+    tmp = tempfile.mkdtemp(prefix="pihole-tls-test-")
+    made = _self_signed_cert(tmp)
+    if made is None:
+        print("SKIP tls https tests (openssl unavailable)")
+        return
+    cert, key = made
+    ctx = Ctx(nfakes=1)
+    try:
+        ctx.fakes[0].stop()
+        fake = FakePihole()
+        fake.tls_cert = (cert, key)
+        fake.start()
+        ctx.fakes = [fake]
+
+        # Default (no CA, no opt-out): OS trust store rejects the
+        # self-signed certificate, the password is never sent
+        # (zero HTTP requests), and there is no fallback retry.
+        _set_conf(ctx)
+        rc, payload, _o, err = ctx.check()
+        check("tls default self-signed check rc=4 unknown",
+              rc == 4 and payload["status"] == "unknown"
+              and payload["units"][0]["success"] is False)
+        check("tls default: error names verification failure",
+              "TLS certificate verification failed"
+              in payload["units"][0].get("error", ""))
+        rc, payload, _o, _e = ctx.ban()
+        check("tls default self-signed ban rc=1 failed",
+              rc == 1 and payload["status"] == "failed")
+        check("tls default: no request reached the server",
+              fake.requests == 0
+              and fake.client_entry(MAC) is None)
+
+        # PIHOLE_TLS_VERIFY=system is the same verified default.
+        _set_conf(ctx, extra=['PIHOLE_TLS_VERIFY="system"'])
+        rc, payload, _o, _e = ctx.check()
+        check("tls system self-signed check rc=4, still no request",
+              rc == 4 and fake.requests == 0)
+
+        # Named CA (the self-signed cert itself, SAN matches the
+        # IP URL): verified and works.
+        _set_conf(ctx, extra=['PIHOLE_CACERT="%s"' % cert])
+        rc, payload, _o, err = ctx.check()
+        check("tls cacert check rc=0 ok",
+              rc == 0 and payload["status"] == "ok", err)
+        rc, payload, _o, err = ctx.ban()
+        check("tls cacert ban rc=0 and banned",
+              rc == 0 and banned(fake), err)
+        rc, payload, _o, err = ctx.release()
+        check("tls cacert release rc=0", rc == 0, err)
+
+        # Same CA but a URL host the certificate is not valid for:
+        # verification still fails (a CA file does not waive the
+        # hostname check), and nothing is sent.
+        before = fake.requests
+        _set_conf(ctx,
+                  instances=[("pihole-0",
+                              "https://localhost:%d" % fake.port)],
+                  extra=['PIHOLE_CACERT="%s"' % cert])
+        rc, payload, _o, _e = ctx.check()
+        check("tls cacert hostname mismatch rc=4, no request",
+              rc == 4 and fake.requests == before)
+
+        # Explicit off: works unverified, warns on stderr.
+        _set_conf(ctx, extra=['PIHOLE_TLS_VERIFY="off"'])
+        rc, payload, _o, err = ctx.check()
+        check("tls off check rc=0 ok with WARNING",
+              rc == 0 and payload["status"] == "ok"
+              and "WARNING" in err
+              and "PIHOLE_TLS_VERIFY=off" in err, err)
+
+        # Contradictory / invalid TLS settings: configuration
+        # error, nothing sent.
+        for label, extra in [
+                ("off+cacert",
+                 ['PIHOLE_TLS_VERIFY="off"',
+                  'PIHOLE_CACERT="%s"' % cert]),
+                ("system+cacert",
+                 ['PIHOLE_TLS_VERIFY="system"',
+                  'PIHOLE_CACERT="%s"' % cert]),
+                ("bogus mode", ['PIHOLE_TLS_VERIFY="sometimes"']),
+                ("missing cacert file",
+                 ['PIHOLE_CACERT="/nonexistent/pihole-ca.pem"'])]:
+            before = fake.requests
+            _set_conf(ctx, extra=extra)
+            rc, payload, _o, _e = ctx.check()
+            check("tls %s check rc=4 unknown, no request" % label,
+                  rc == 4 and payload["status"] == "unknown"
+                  and fake.requests == before)
+            rc, payload, _o, _e = ctx.ban()
+            check("tls %s ban rc=1 failed, no request" % label,
+                  rc == 1 and payload["status"] == "failed"
+                  and fake.requests == before)
+    finally:
+        ctx.close()
+
+
+def test_tls_off_on_http_only_does_not_warn():
+    # http stays allowed (existing contract) and TLS settings do
+    # not affect it; the off warning is for https instances.
+    ctx = Ctx(nfakes=1)
+    try:
+        _set_conf(ctx, extra=['PIHOLE_TLS_VERIFY="off"'])
+        rc, payload, _o, err = ctx.check()
+        check("http with tls off: check ok, no warning",
+              rc == 0 and payload["status"] == "ok"
+              and "WARNING" not in err, err)
     finally:
         ctx.close()
 

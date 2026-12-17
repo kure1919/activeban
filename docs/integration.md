@@ -561,6 +561,30 @@ executes it. Because `PIHOLE_PASSWORD` is a credential, keep
 `fw-target.conf` owned by root and readable only by the daemon user
 (mode `640`) once the Pi-hole executor is in use.
 
+Pi-hole instance URLs are validated at configuration load: `http` or
+`https` (the existing contract; `http` sends the password in
+cleartext), a valid hostname or IP literal, no userinfo, query, or
+fragment. An invalid URL is a configuration error — nothing executes
+and no credential is sent to any instance. For `https`, TLS
+verification is on by default against the OS standard trust store.
+Exactly one verification choice applies: the OS store (default, or
+spelled `PIHOLE_TLS_VERIFY="system"`), a named CA file
+(`PIHOLE_CACERT`, which replaces the OS store), or the explicit
+opt-out `PIHOLE_TLS_VERIFY="off"` (unverified; a `WARNING` is printed
+on every run). Combining `PIHOLE_TLS_VERIFY` with `PIHOLE_CACERT`, or
+any other value, is a configuration error, as is an unreadable CA
+file when an `https` instance is configured. There is no automatic fallback: a certificate that fails
+verification fails that unit and the password is not sent.
+**Upgrade impact:** Pi-hole's built-in certificate is self-signed for
+`pi.hole`, so an existing `https://<IP>:8443` setup with no
+`PIHOLE_CACERT` — previously encrypted but unverified — now fails
+verification until the operator either sets `PIHOLE_CACERT` to the
+issuing CA *and* uses a URL host the certificate is valid for (a name
+resolving to the instance, or a certificate with an IP SAN),
+installs a publicly trusted certificate, or explicitly sets
+`PIHOLE_TLS_VERIFY="off"` to restore the old unverified behaviour.
+Existing `PIHOLE_CACERT` and `http` setups are unchanged.
+
 ### Included executors
 
 | Executor | Units | Behaviour | TTL / persistence notes |
@@ -609,7 +633,15 @@ daemon user, the other two by the verification user).
 
 If this file is absent, Talk notification is disabled. If delivery fails,
 messages are appended to the spool (`/var/lib/activeban/spool.jsonl` by
-default) and retried on a later notification/flush.
+default) and retried on a later notification/flush. `base_url` is
+validated when the configuration is loaded: it must be an `https` URL
+(the Talk contract is HTTPS only; `http` is rejected) with a valid
+hostname or IP literal, and must not contain userinfo, a query, or a
+fragment (a path prefix for a subdirectory install is fine). An
+invalid `base_url` — or any other malformed field — is a configuration
+error: the daemon logs `talk_config_error`, sends no credential
+anywhere, and notifications spool until the file is fixed and the
+daemon restarted. TLS is verified against the OS trust store.
 
 `llm.json`:
 

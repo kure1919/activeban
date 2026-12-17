@@ -109,6 +109,14 @@
 #                    Duplicate names or URLs (including trailing-
 #                    slash variants) are configuration errors.
 #                    The old PIHOLE_URLS form is not accepted.
+#                    Each URL is validated at configuration load:
+#                    http or https only (the existing contract;
+#                    http sends the password in cleartext, prefer
+#                    https), a valid hostname or IP literal as
+#                    host, no userinfo, no query/fragment, a valid
+#                    port when present. An invalid URL is a
+#                    configuration error: nothing executes and no
+#                    credential is sent to any instance.
 #   PIHOLE_PASSWORD  the Pi-hole API password used on all instances:
 #                    an application password (Settings > API) is the
 #                    right credential; the web password also works.
@@ -119,12 +127,42 @@
 #                    sessions, or use the web password instead.
 #   PIHOLE_GROUP     ban group name (default "activeban-banned")
 #   PIHOLE_CACERT    optional CA/cert file to verify the instances'
-#                    TLS certificates. Without it, https connections
-#                    are encrypted but NOT verified (Pi-hole's
-#                    built-in certificate is self-signed and issued
-#                    for "pi.hole", so it cannot verify for an IP
-#                    URL). The password is a credential: keep
-#                    fw-target.conf at mode 640 root:<daemon user>.
+#                    TLS certificates against, INSTEAD of the OS
+#                    trust store. Without it (and without
+#                    PIHOLE_TLS_VERIFY), https is verified against
+#                    the OS standard trust store. There is no
+#                    automatic fallback: a certificate that fails
+#                    verification fails that unit and the password
+#                    is not sent. Pi-hole's built-in certificate is
+#                    self-signed and issued for "pi.hole", so the
+#                    typical https://<IP>:8443 setup does NOT
+#                    verify by default: either point PIHOLE_CACERT
+#                    at the issuing CA/certificate AND use a URL
+#                    host the certificate is valid for (a name
+#                    resolving to the instance, or a reissued
+#                    certificate with an IP SAN), install a
+#                    publicly trusted certificate, or explicitly
+#                    opt out below. When an https instance is
+#                    configured, an unreadable/invalid
+#                    PIHOLE_CACERT file is a configuration error
+#                    (nothing executes).
+#   PIHOLE_TLS_VERIFY
+#                    optional explicit TLS verification choice:
+#                    "system" (the default when unset; OS trust
+#                    store) or "off" (no certificate verification
+#                    at all: encrypted but unauthenticated, the
+#                    password goes to whoever answers; a WARNING
+#                    is printed to stderr on every run that has an
+#                    https instance). Any other value is a
+#                    configuration error. Combining it with
+#                    PIHOLE_CACERT is a configuration error either
+#                    way ("off" contradicts a CA; "system" plus a
+#                    CA file is ambiguous because the file
+#                    replaces, not extends, the system store):
+#                    choose exactly one of system store / CA file
+#                    / explicit off. The password is a credential:
+#                    keep fw-target.conf at mode 640
+#                    root:<daemon user>.
 #   PIHOLE_IP_TARGETS
 #                    optional, default off. Set to 1 to allow
 #                    IP-keyed client entries (DNS-only ban keyed by
@@ -174,7 +212,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit, urlunsplit
 
 DENY_REGEX = ".*"
 ENTRY_COMMENT = "activeban"
@@ -241,6 +279,156 @@ def _client_id(value):
 def ip_targets_enabled(conf):
     return (conf.get("PIHOLE_IP_TARGETS") or "").strip().lower() \
         in ("1", "true", "yes", "on")
+
+
+# -- credential-destination URL validation ---------------------------
+# The same validation lives in activeban.py (Nextcloud Talk): the
+# two are deployed as standalone scripts, so neither imports the
+# other. URLs are validated at configuration load; an invalid one
+# is a configuration error and no credential is sent anywhere.
+# Whether http is allowed follows each destination's existing
+# contract: Pi-hole allows http/https, Nextcloud is https only.
+def _valid_url_host(host):
+    """A valid hostname or IP literal. Single-label LAN names
+    ("pihole") and a trailing-dot FQDN are fine; underscores and
+    other non-DNS characters, empty labels, and leading/trailing
+    hyphens are not. inet_aton-style numeric forms (2130706433,
+    0x7f.1, 127.1, 999.1.1.1) are not hostnames: a resolver may
+    read them as a different address than the operator sees (a
+    valid IPv4 literal already passes above)."""
+    if not host or len(host) > 253 or "%" in host:
+        return False
+    try:
+        ipaddress.ip_address(host)
+        return True
+    except ValueError:
+        pass
+    if ":" in host:
+        return False
+    name = host[:-1] if host.endswith(".") else host
+    if not name or len(name) > 253:
+        return False
+    labels = name.split(".")
+    if all(re.fullmatch(r"0[xX][0-9A-Fa-f]+|[0-9]+", label)
+           for label in labels):
+        return False
+    for label in labels:
+        if not 1 <= len(label) <= 63 or label[0] == "-" \
+                or label[-1] == "-" \
+                or not all(c.isalnum() or c == "-" for c in label):
+            return False
+        try:
+            if len(label.encode("idna")) > 63:
+                return False
+        except UnicodeError:
+            return False
+    return True
+
+
+def validate_base_url(value, allowed_schemes):
+    """Validate a credential-bearing base URL and return it
+    normalised, or raise ValueError with the reason (never echoing
+    the value: userinfo could hold a password that must not reach
+    a log). Non-allowed scheme, missing host, userinfo,
+    query/fragment, empty/out-of-range port, and
+    whitespace/control/backslash are configuration errors. A path
+    prefix (reverse-proxy deployment) is allowed."""
+    if not isinstance(value, str) or not value:
+        raise ValueError("URL must be a non-empty string")
+    if any(ord(c) <= 0x20 or ord(c) == 0x7f for c in value) \
+            or "\\" in value:
+        raise ValueError(
+            "URL contains whitespace, a control character, "
+            "or a backslash")
+    try:
+        parts = urlsplit(value)
+        host = parts.hostname
+        port = parts.port
+    except ValueError as exc:
+        raise ValueError("unparsable URL (%s)" % exc)
+    scheme = parts.scheme.lower()
+    if scheme not in allowed_schemes:
+        raise ValueError("URL scheme must be %s"
+                         % "/".join(sorted(allowed_schemes)))
+    if not parts.netloc or not host:
+        raise ValueError("URL has no host")
+    if parts.username is not None or parts.password is not None \
+            or "@" in parts.netloc:
+        raise ValueError("URL must not contain userinfo")
+    if not _valid_url_host(host):
+        raise ValueError(
+            "URL host is not a valid hostname or IP literal")
+    if port is not None and not 1 <= port <= 65535:
+        raise ValueError("URL port out of range")
+    # Reject an empty port "host:" and stray colons "host:443:80"
+    # (urlsplit passes the former through as port=None).
+    if parts.netloc.startswith("["):
+        rest = parts.netloc[parts.netloc.index("]") + 1:]
+    elif ":" in parts.netloc:
+        rest = ":" + parts.netloc.split(":", 1)[1]
+    else:
+        rest = ""
+    if rest and not re.fullmatch(r":[0-9]+", rest):
+        raise ValueError("URL port is invalid")
+    if parts.query or parts.fragment:
+        raise ValueError(
+            "base URL must not contain a query or fragment")
+    if any(ord(c) > 0x7e for c in parts.path):
+        raise ValueError("URL path must be percent-encoded ASCII")
+    netloc = "[%s]" % host if ":" in host else host
+    if port is not None:
+        netloc += ":%d" % port
+    return urlunsplit(
+        (scheme, netloc, parts.path.rstrip("/"), "", ""))
+
+
+def tls_context(conf, instances, conf_path):
+    """The SSL context for https instances, decided once at
+    configuration load (see PIHOLE_CACERT / PIHOLE_TLS_VERIFY in
+    the header). Exactly one of: OS trust store (default),
+    PIHOLE_CACERT file, or explicit PIHOLE_TLS_VERIFY=off with a
+    warning. Invalid or contradictory settings, and (when an
+    https instance is configured) an unreadable CA file, are
+    configuration errors: nothing executes. Verification failure
+    at connect time never falls back to unverified or to http."""
+    mode = (conf.get("PIHOLE_TLS_VERIFY") or "").strip().lower()
+    cacert = (conf.get("PIHOLE_CACERT") or "").strip() or None
+    units = list(instances)
+    if mode not in ("", "system", "off"):
+        raise PiholeError(
+            "PIHOLE_TLS_VERIFY must be 'system' or 'off' in %s"
+            % conf_path, units=units)
+    if cacert and mode:
+        raise PiholeError(
+            "PIHOLE_CACERT and PIHOLE_TLS_VERIFY=%s in %s are "
+            "contradictory: choose exactly one of the OS trust "
+            "store, a CA file, or explicit off"
+            % (mode, conf_path), units=units)
+    if not any(url.startswith("https://")
+               for url in instances.values()):
+        # No https instance: TLS settings have nothing to act on,
+        # so do not pay for loading a trust store on every run
+        # (the mode/combination above is still validated). An
+        # unreadable PIHOLE_CACERT is then only reported once an
+        # https instance is configured.
+        return None
+    if mode == "off":
+        err("WARNING: PIHOLE_TLS_VERIFY=off disables Pi-hole "
+            "TLS certificate verification; the password is "
+            "sent to an unauthenticated server")
+        # No trust store is loaded for the explicit opt-out.
+        ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        return ctx
+    if cacert:
+        try:
+            return ssl.create_default_context(cafile=cacert)
+        except (OSError, ssl.SSLError) as exc:
+            raise PiholeError(
+                "cannot load PIHOLE_CACERT %s: %s" % (cacert, exc),
+                units=units)
+    return ssl.create_default_context()
 
 
 # -- Pi-hole list-response validation (R94) ---------------------------
@@ -361,18 +549,28 @@ def validate_clients(resp):
 
 
 class Pihole:
-    def __init__(self, base, password, cacert):
+    def __init__(self, base, password, tls_ctx):
+        # base is already validated/normalised by load_settings;
+        # tls_ctx is the context decided there (system store, CA
+        # file, or explicit off). It is used for https only; an
+        # http instance sends the password in cleartext (the
+        # existing contract, see the header).
         self.base = base.rstrip("/")
         self.password = password
         self.sid = None
-        self.ctx = None
-        if self.base.startswith("https://"):
-            if cacert:
-                self.ctx = ssl.create_default_context(cafile=cacert)
-            else:
-                self.ctx = ssl.create_default_context()
-                self.ctx.check_hostname = False
-                self.ctx.verify_mode = ssl.CERT_NONE
+        self.ctx = tls_ctx if urlsplit(self.base).scheme == "https" \
+            else None
+
+    def _tls_verify_failed(self, exc):
+        # No fallback: the password was not sent. Name the two
+        # explicit ways out so a self-signed deployment broken by
+        # the verified-by-default change is diagnosable from the
+        # unit error alone.
+        return ("TLS certificate verification failed for %s: %s "
+                "(no fallback; set PIHOLE_CACERT to the issuing CA "
+                "and use a URL host the certificate is valid for, "
+                "or explicitly set PIHOLE_TLS_VERIFY=off)"
+                % (self.base, exc))
 
     def _timeout(self):
         left = DEADLINE_SECONDS - (time.monotonic() - START)
@@ -404,10 +602,15 @@ class Pihole:
                 detail = ""
             raise PiholeError("HTTP %d%s" % (
                 exc.code, (": " + detail) if detail else ""))
-        except (urllib.error.URLError, OSError) as exc:
-            raise PiholeError("unreachable: %s" % (exc.reason
-                                                  if hasattr(exc, "reason")
-                                                  else exc))
+        except urllib.error.URLError as exc:
+            if isinstance(exc.reason,
+                          ssl.SSLCertVerificationError):
+                raise PiholeError(self._tls_verify_failed(exc.reason))
+            raise PiholeError("unreachable: %s" % exc.reason)
+        except ssl.SSLCertVerificationError as exc:
+            raise PiholeError(self._tls_verify_failed(exc))
+        except OSError as exc:
+            raise PiholeError("unreachable: %s" % exc)
         if not raw:
             return {}
         try:
@@ -624,10 +827,10 @@ class Pihole:
                 "post-state check failed: client still in ban group")
 
 
-def run_on(url, password, cacert, client, group_name, action):
+def run_on(url, password, tls_ctx, client, group_name, action):
     try:
-        ph = Pihole(url, password, cacert)
-    except Exception as exc:  # e.g. unreadable PIHOLE_CACERT
+        ph = Pihole(url, password, tls_ctx)
+    except Exception as exc:
         raise PiholeError("cannot initialise client: %s" % exc)
     try:
         ph.login()
@@ -639,10 +842,10 @@ def run_on(url, password, cacert, client, group_name, action):
         ph.logout()
 
 
-def run_check_on(url, password, cacert, group_name):
+def run_check_on(url, password, tls_ctx, group_name):
     try:
-        ph = Pihole(url, password, cacert)
-    except Exception as exc:  # e.g. unreadable PIHOLE_CACERT
+        ph = Pihole(url, password, tls_ctx)
+    except Exception as exc:
         raise PiholeError("cannot initialise client: %s" % exc)
     try:
         ph.login()
@@ -652,13 +855,16 @@ def run_check_on(url, password, cacert, group_name):
 
 
 def load_settings(conf_path):
-    """(instances, password, group_name, cacert, conf) or
+    """(instances, password, group_name, tls_ctx, conf) or
     PiholeError. instances is an ordered {unit name: base URL}
-    dict; the name is the stable unit id, separated from the URL
-    (R92). Zero units, duplicate names/URLs, and malformed pairs
-    are configuration errors, not a healthy empty configuration.
-    The error carries the configured unit names when they could be
-    read, so check can name the units it could not serve."""
+    dict with validated, normalised URLs; the name is the stable
+    unit id, separated from the URL (R92). Zero units, duplicate
+    names/URLs, malformed pairs, an invalid instance URL, and
+    invalid/contradictory TLS settings are configuration errors,
+    not a healthy empty configuration: nothing executes and no
+    credential is sent. The error carries the configured unit
+    names when they could be read, so check can name the units it
+    could not serve."""
     conf = load_config(conf_path)
     pairs = (conf.get("PIHOLE_INSTANCES") or "").split()
     if not pairs:
@@ -670,28 +876,37 @@ def load_settings(conf_path):
     seen_urls = {}
     for pair in pairs:
         name, sep, url = pair.partition("=")
-        if not sep or not UNIT_NAME_RE.match(name) \
-                or not (url.startswith("http://")
-                        or url.startswith("https://")):
+        if not sep or not UNIT_NAME_RE.match(name):
+            # Never echo the pair: a userinfo URL could hold a
+            # password that must not reach a log.
             raise PiholeError(
-                "bad PIHOLE_INSTANCES entry %r in %s (want "
-                "name=http(s)://...)" % (pair, conf_path),
+                "bad PIHOLE_INSTANCES entry in %s (want "
+                "name=http(s)://host...)" % conf_path,
                 units=list(instances))
+        try:
+            # http is allowed by the existing Pi-hole contract
+            # (Docker 8100); https is TLS-verified per
+            # tls_context below.
+            url = validate_base_url(url, {"http", "https"})
+        except ValueError as exc:
+            raise PiholeError(
+                "bad PIHOLE_INSTANCES url for %r in %s: %s"
+                % (name, conf_path, exc), units=list(instances))
         if name in instances:
             raise PiholeError("duplicate PIHOLE_INSTANCES name %r "
                               "in %s" % (name, conf_path),
                               units=list(instances))
-        if url.rstrip("/") in seen_urls:
+        if url in seen_urls:
             raise PiholeError("duplicate PIHOLE_INSTANCES url in %s"
                               % conf_path, units=list(instances))
         instances[name] = url
-        seen_urls[url.rstrip("/")] = name
+        seen_urls[url] = name
     if "PIHOLE_PASSWORD" not in conf:
         raise PiholeError("PIHOLE_PASSWORD missing in %s" % conf_path,
                           units=list(instances))
     return (instances, conf["PIHOLE_PASSWORD"],
             conf.get("PIHOLE_GROUP") or DEFAULT_GROUP,
-            conf.get("PIHOLE_CACERT") or None, conf)
+            tls_context(conf, instances, conf_path), conf)
 
 
 def emit(status, code, **fields):
@@ -705,7 +920,7 @@ def do_check(conf_path):
     """Observe every unit independently (see header). A readable
     unit reports its targets even when another unit is unknown."""
     try:
-        instances, password, group_name, cacert, _conf = \
+        instances, password, group_name, tls_ctx, _conf = \
             load_settings(conf_path)
     except PiholeError as exc:
         # Cannot even attempt the read (or zero/duplicate units):
@@ -718,7 +933,7 @@ def do_check(conf_path):
     all_ok = True
     for name, url in instances.items():
         try:
-            _gid, managed = run_check_on(url, password, cacert,
+            _gid, managed = run_check_on(url, password, tls_ctx,
                                          group_name)
         except Exception as exc:
             all_ok = False
@@ -822,7 +1037,7 @@ def main(argv):
         return bad(str(exc))
 
     try:
-        instances, password, group_name, cacert, conf = \
+        instances, password, group_name, tls_ctx, conf = \
             load_settings(conf_path)
     except PiholeError as exc:
         err(str(exc))
@@ -854,7 +1069,7 @@ def main(argv):
                             "error": "unknown unit"})
             continue
         try:
-            run_on(instances[unit], password, cacert, target,
+            run_on(instances[unit], password, tls_ctx, target,
                    group_name, op)
         except Exception as exc:
             err("%s failed on %s: %s" % (op, unit, exc))
