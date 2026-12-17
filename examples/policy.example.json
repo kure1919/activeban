@@ -15,6 +15,7 @@
  "trigger_classes": {
   "canary": "test",
   "behavior": "normal",
+  "night": "normal",
   "intel": "high",
   "manual": "manual"
  },
