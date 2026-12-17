@@ -60,6 +60,13 @@ fi
 # does not know each executor's unit composition.
 install -m 0755 "$SRC/fw.d/activeban-pihole" /usr/local/sbin/activeban-pihole
 install -m 0755 "$SRC/fw.d/activeban-ip" /usr/local/sbin/activeban-ip
+install -m 0755 "$SRC/fw.d/activeban-flint" /usr/local/sbin/activeban-flint
+# The flint-kick agent (fw.d/flint-kick-agent.sh) is NOT installed
+# here: it runs on each AP and is placed there by hand, together
+# with /etc/flint-kick.conf and the forced-command authorized_keys
+# line (docs/flint-kick.md). Installing the executor above does not
+# enable it; policy keeps flint-kick enabled:false until the
+# acceptance gates in that document pass.
 # Read-only collector. Program only: keys, environment, and the
 # timer/cron schedule are operator setup (see the script header).
 install -m 0755 "$SRC/collector/activeban-collect.sh" /usr/local/sbin/activeban-collect.sh
@@ -106,10 +113,15 @@ install_secret device_profiles.json examples/device_profiles.example.json qllm
 echo "== installed =="
 echo "daemon : systemctl enable --now activeban"
 echo "verify : systemctl enable --now activeban-verify"
-echo "executors: activeban-pihole / activeban-ip installed in"
-echo "  /usr/local/sbin, but NOT enabled by this script. Enable them in"
-echo "  policy.json's executors registry (enabled + command). There is"
-echo "  no legacy ban_cmd/release_cmd pair; old policy keys are rejected."
+echo "executors: activeban-pihole / activeban-ip / activeban-flint"
+echo "  installed in /usr/local/sbin, but NOT enabled by this script."
+echo "  Enable them in policy.json's executors registry (enabled +"
+echo "  command). There is no legacy ban_cmd/release_cmd pair; old"
+echo "  policy keys are rejected."
+echo "flint-kick: executor installed only. The agent"
+echo "  (fw.d/flint-kick-agent.sh) is placed on each AP by hand with"
+echo "  /etc/flint-kick.conf and a forced-command authorized_keys line;"
+echo "  keep enabled:false until the docs/flint-kick.md gates pass."
 echo "collector: /usr/local/sbin/activeban-collect.sh installed, but not"
 echo "  scheduled. Operator work: per-feed SSH keys + COLLECT_* environment"
 echo "  and a systemd timer / cron entry (every 5 minutes)."

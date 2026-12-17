@@ -409,7 +409,8 @@ Executors are registered in `policy.json` (section 7):
                    "command": "/usr/local/sbin/activeban-ip",
                    "release_unowned": true},
     "flint-kick": {"enabled": false, "command": "/usr/local/sbin/activeban-flint",
-                   "timeout_seconds": 60, "release_unowned": false,
+                   "target_type": "mac", "timeout_seconds": 60,
+                   "release_unowned": false,
                    "refresh_ban_on_reconcile": true}
   }
 }
@@ -421,7 +422,8 @@ the executor is the source of truth for which units it manages, and
 the daemon does not know what a unit is. Shipped unit assignments:
 Pi-hole — one unit per configured server (unit id is the stable
 instance name, separated from the URL); nft-wan — one unit (the
-gateway); flint-kick — one unit per BSS.
+gateway); flint-kick — one unit per AP × BSS (unit id
+`"<ap-name>/<bss>"`).
 
 `release_unowned` (boolean, default `false`) decides whether an
 observed ban with no self-applied record is released when no desired
@@ -456,9 +458,16 @@ final physical TTL, grace included, at 1,800 seconds
 (`min(remaining logical TTL + grace, 1800)`), extend an existing
 ban by re-banning without an intervening release, and omit
 `expires_at` from check targets (the physical expiry is not the
-logical expiry). Whether re-banning extends the existing hostapd
-ban without a gap must be verified on both APs before enabling
-(see the flint-kick design sheet). If a refresh cannot run before
+logical expiry). That extension behaviour was verified on both APs
+of the reference deployment on 2026-12-16, together with the
+32-bit `ban_time` wrap. The executor and its AP-side agent are
+implemented, but the remaining acceptance gates (Dropbear
+restriction enforcement, `jshn.sh` semantics, `del_client` response
+shape, sysupgrade survival, daemon-host→AP reachability) have not
+been run on production hardware, so flint-kick stays registered
+`enabled: false` until they pass — see
+[`flint-kick.md`](flint-kick.md) for the deployment and acceptance
+procedure. If a refresh cannot run before
 the physical expiry — communication failure, daemon stopped — a
 gap in enforcement can occur; uninterrupted enforcement is not
 guaranteed. Keep the reconcile interval plus executor timeouts
@@ -555,7 +564,10 @@ Executor-specific configuration lives in:
 ```
 
 for example the Pi-hole instances (`PIHOLE_*`; see
-`examples/pihole.example.conf` and the script header). The Pi-hole
+`examples/pihole.example.conf` and the script header) and the
+flint-kick APs/units/keys (`FLINT_*`; see
+`examples/flint.example.conf` and [`flint-kick.md`](flint-kick.md)).
+The Pi-hole
 executor only *parses* this file for its `PIHOLE_*` keys; it never
 executes it. Because `PIHOLE_PASSWORD` is a credential, keep
 `fw-target.conf` owned by root and readable only by the daemon user
@@ -595,7 +607,7 @@ Existing `PIHOLE_CACERT` and `http` setups are unchanged.
 |---|---|---|---|
 | `fw.d/activeban-pihole` | one per configured Pi-hole server (unit id = stable instance name from `PIHOLE_INSTANCES`, separated from the URL) | Assigns the client, keyed by MAC, exclusively to a dedicated group whose only list entry is a deny-all regex (`.*`); release removes the assignment (deleting the client entry when the ban group was its only group). Success is judged by re-reading the client entry and verifying the blocking mechanism (ban group enabled, deny-all regex present/enabled/assigned to exactly that group) on that server; `check` reports `effective: false` when the mechanism is broken so reconcile re-bans to repair it. A one-sided success is kept as that unit's applied record and the other unit is repaired by reconcile — there is no cross-unit rollback. | The group and regex entry persist on each Pi-hole; membership is daemon-driven via release/TTL. DNS-layer only: it stops name resolution for devices that use Pi-hole, not direct-IP traffic or DNS-over-HTTPS to an outside resolver. The executor owns the Pi-hole client entry of any MAC it bans. |
 | `fw.d/activeban-ip` (nft-wan) | one (the gateway) | nft forward drop on the gateway via an SSH forced command, with CIDR/protected-IP guards. | Passes TTL to nft as an element timeout (daemon TTL + grace) as well. **Not yet verified on real hardware**; bench it (offload, fw4 priority, NAT matching) and use `ACTIVEBAN_DRY_RUN=1` first. See the script header. |
-| flint-kick | one per BSS | hostapd deny + deauthenticate. Not implemented yet. | Registered `enabled: false`. Bench-verified 2026-12-16 on both APs: hostapd `ban_time` wraps at 32 bits, so the executor must cap the final physical TTL (grace included) at 1,800 s and rely on `refresh_ban_on_reconcile: true` to extend it every cycle without an intervening release; verify that extension on both APs before enabling. A refresh missed past the physical expiry leaves an enforcement gap. |
+| `fw.d/activeban-flint` (flint-kick) + `fw.d/flint-kick-agent.sh` (on each AP) | one per AP × BSS (unit id `"<ap-name>/<bss>"`) | hostapd deny + deauthenticate via ubus `del_client` / `list_bans`, reached over SSH with a per-AP key pinned to a per-AP `known_hosts`, executing only the root-owned agent as a forced command. Implemented, but **not yet accepted on real hardware**; keep registered `enabled: false` until the gates in [`flint-kick.md`](flint-kick.md) pass. | Bench-verified 2026-12-16 on both APs: hostapd `ban_time` wraps at 32 bits, and re-banning without an intervening release extends the existing ban. The executor therefore caps the final physical TTL (grace included) at 1,800 s and relies on `refresh_ban_on_reconcile: true` (60 s reconcile) to extend it every cycle. A refresh missed past the physical expiry leaves an enforcement gap. `release_unowned: false`: externally applied hostapd bans are neither adopted nor released. |
 
 ---
 
@@ -890,6 +902,7 @@ test-class releases and TTL expiry do not increment the count (R40).
                    "release_unowned": true},
     "flint-kick": {"enabled": false,
                    "command": "/usr/local/sbin/activeban-flint",
+                   "target_type": "mac", "timeout_seconds": 60,
                    "release_unowned": false,
                    "refresh_ban_on_reconcile": true}
   },
@@ -994,12 +1007,20 @@ by reconcile, never rolled back. Shipped executors:
   nft element timeouts (daemon TTL + grace). **Not yet verified on
   real hardware**; bench it (offload, fw4 priority, NAT matching)
   and use `ACTIVEBAN_DRY_RUN=1` first. See the script header.
-- `flint-kick` (hostapd deny + deauth, one unit per BSS) is not
-  implemented yet; register it `enabled: false` with
+- `fw.d/activeban-flint` (flint-kick: hostapd deny + deauth, one
+  unit per AP × BSS, unit id `"<ap-name>/<bss>"`) with its AP-side
+  agent `fw.d/flint-kick-agent.sh`, reached over SSH forced command
+  with per-AP keys and pinned per-AP `known_hosts`. Implemented,
+  but not yet accepted on real hardware: register it
+  `enabled: false` with `target_type: "mac"`,
+  `timeout_seconds: 60`, `release_unowned: false`, and
   `refresh_ban_on_reconcile: true` (physical TTL capped at
-  1,800 s including grace; see section 4) until the executor is
-  implemented and ban extension without release is verified on
-  both APs.
+  1,800 s including grace; ban extension by re-banning without
+  release verified on both APs 2026-12-16 — section 4) until the
+  acceptance gates in [`flint-kick.md`](flint-kick.md) pass.
+  Configuration is the `FLINT_*` keys in fw-target.conf plus each
+  AP's `/etc/flint-kick.conf` BSS allowlist (see
+  `examples/flint.example.conf`).
 
 Applied records are per unit and carry a copy of the executor's
 `command`, `timeout_seconds`, `release_unowned`, and

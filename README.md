@@ -48,8 +48,9 @@ and pluggable:
     dies (DNS-layer only: direct-IP traffic and outside DoH
     resolvers are not stopped)
   - nft WAN drop on the gateway (one unit) via an SSH forced command
-  - Wi-Fi kick (hostapd deny + deauthenticate, one unit per BSS;
-    registered disabled until its bench work is done)
+  - Wi-Fi kick (hostapd deny + deauthenticate, one unit per
+    AP × BSS; implemented but not yet accepted on real hardware,
+    so registered disabled — see `docs/flint-kick.md`)
   - anything else that can be scripted to the Unit interface —
     e.g. moving a client to a quarantine VLAN — is just another
     executor command.
@@ -219,11 +220,14 @@ Details and the staged procedure are in
 - `activeban.py` — daemon + CLI + LLM verification loop (single file, stdlib only)
 - `deploy.sh` — idempotent installer (users, files, systemd units, executors, collector; never touches state, never edits policy on its own)
 - `fw.d/` — executor commands speaking the Unit interface
-  (`activeban-pihole`, `activeban-ip`), with a stub-based test suite
+  (`activeban-pihole`, `activeban-ip`, `activeban-flint`), the
+  AP-side Wi-Fi kick agent (`flint-kick-agent.sh`, installed by hand
+  on each AP, not by deploy.sh), with a stub-based test suite
   for the Pi-hole executor in `fw.d/pihole-tests/`
 - `examples/` — sample configuration files (`policy.example.json`,
   `nextcloud.example.json`, `llm.example.json`, `openai.key.example`,
-  `pihole.example.conf`, `detector-prompt.example.txt`)
+  `pihole.example.conf`, `flint.example.conf`,
+  `detector-prompt.example.txt`)
   and integration helpers, including the SSH forced-command receiver
   for a detector on another host
 - `systemd/` — `activeban.service` (daemon, unprivileged user) and
@@ -232,6 +236,9 @@ Details and the staged procedure are in
 - `docs/integration.md` — the implementation contract: detector CLI/JSON,
   remote-detector SSH bridge, local socket protocol, enforcement-command
   arguments and exit status, configuration, and a staged first-run checklist
+- `docs/flint-kick.md` — Wi-Fi kick deployment and acceptance guide:
+  per-AP keys and pinned host keys, forced-command (R78) tests,
+  dummy-MAC canary, enabling and retirement
 
 ## Quick start
 

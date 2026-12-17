@@ -36,6 +36,8 @@
   "flint-kick": {
    "enabled": false,
    "command": "/usr/local/sbin/activeban-flint",
+   "target_type": "mac",
+   "timeout_seconds": 60,
    "release_unowned": false,
    "refresh_ban_on_reconcile": true
   }

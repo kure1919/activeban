@@ -1,0 +1,826 @@
+#!/usr/bin/env python3
+# activeban executor: flint-kick (hostapd deny + deauthenticate on
+# OpenWrt APs, one Unit per BSS).
+#
+# This script runs on the daemon host. It does not talk to hostapd
+# itself: per AP it opens one SSH connection to that AP's agent (a
+# forced command on the AP, a separate component) and sends a single
+# wire command; the agent performs the hostapd operation and answers
+# with one line of JSON. Unit ids are "<ap name>/<bss>", e.g.
+# "ap-a/phy0-ap0"; the AP name is a stable operator-chosen name,
+# separated from the AP's host address, so renumbering an AP does
+# not change unit identity.
+#
+# Contract (Unit IF, shared by all executors):
+#   activeban-flint check
+#     -> {"status":"ok"|"unknown","op":"check",
+#         "units":[{"unit":"ap-a/phy0-ap0","success":true,
+#                    "targets":[{"type":"mac","value":...}]},
+#                   {"unit":"ap-b/phy0-ap0","success":false}]}
+#        exit 0 only when every managed unit was observed and no
+#        AP reported a configuration anomaly; otherwise unknown/4
+#        with the observations that could be made kept (a failed
+#        unit carries no "targets" key, and an overall unknown is
+#        never upgraded to ok from individual successes).
+#   activeban-flint ban mac <MAC> <ttl> --units '["ap-a/phy0-ap0",...]'
+#   activeban-flint release mac <MAC> --units '["ap-a/phy0-ap0",...]'
+#     -> {"status":"ok"|"partial"|"failed"|"not_applicable",
+#         "op":...,"target_type":"mac","target":...,
+#         "results":[{"unit":...,"success":bool},...]}
+#        exit 0 / 1 / 1 / 3, results in request order. Units are
+#        independent: partial success is kept, never rolled back.
+#        An unknown unit id fails only itself; the known units
+#        still execute. Empty / duplicate / malformed --units and
+#        any other bad argument fail (failed/1) without touching
+#        any AP. An ip target is not_applicable (exit 3, every
+#        result false).
+# Last stdout line is machine-readable JSON (this script prints
+# exactly one line; diagnostics go to stderr).
+#
+# Physical TTL: hostapd's ban_time wraps at 32 bits on the bench
+# hardware, so the physical ban is capped:
+#   physical = min(remaining logical TTL + FLINT_GRACE, 1800) sec.
+# This relies on the daemon re-banning every reconcile cycle
+# (refresh_ban_on_reconcile: true for flint-kick) to extend the
+# physical ban before it expires; check targets therefore carry no
+# expires_at (the physical expiry is not the logical expiry).
+# release_unowned is false for flint-kick (daemon-side setting):
+# this executor operates only on the units it is told to, and
+# discovering a pre-existing ban is never reported as ban success
+# (the agent contract guarantees that).
+#
+# Configuration lives in /etc/activeban/fw-target.conf (override
+# the path with ACTIVEBAN_TARGET_CONF). This script PARSES the file
+# for FLINT_* keys only; it never executes it:
+#   FLINT_APS       space-separated name=host pairs, e.g.
+#                   "ap-a=192.168.150.1 ap-b=192.168.150.2".
+#                   The name is the stable AP identity used in
+#                   unit ids and key file names. Duplicate names
+#                   or hosts are configuration errors.
+#   FLINT_USER      SSH user on the APs (the agent account).
+#   FLINT_KEY_DIR   directory holding, per AP, a dedicated SSH key
+#                   "<ap name>.key" and a pinned host-key file
+#                   "<ap name>.known_hosts" (R78: per-AP dedicated
+#                   keys, host keys pinned, no fallback to a
+#                   shared key or the user's known_hosts). A
+#                   missing key/known_hosts file for any
+#                   configured AP is a configuration error.
+#   FLINT_UNITS     space-separated expected unit ids, e.g.
+#                   "ap-a/phy0-ap0 ap-a/phy0-ap1 ap-b/phy0-ap0".
+#                   This is the source of truth for the managed
+#                   unit set (R83): check asks every AP for exactly
+#                   its units from this list and distrusts an
+#                   answer naming any other set. Every AP in
+#                   FLINT_APS must own at least one unit, and a
+#                   unit's AP must be registered.
+#   FLINT_GRACE     optional, seconds added to the logical TTL
+#                   before the 1800 s cap (default 60, 0..1800).
+#   FLINT_SSH_TIMEOUT
+#                   optional, per-AP SSH timeout in seconds
+#                   (default 20). APs run in parallel, so the
+#                   whole run is bounded by roughly one timeout;
+#                   keep the daemon's executor timeout above it.
+# Any configuration load failure or inconsistency (duplicate AP
+# name/host, unit for an unregistered AP, duplicate unit, missing
+# key/known_hosts, zero units, bad grace/timeout, unknown or
+# duplicated FLINT_* key) is fail-closed: check reports
+# unknown/4 with no units, ban/release report every requested unit
+# false, and no SSH connection is attempted. There is no implicit
+# fallback of any kind.
+#
+# Wire format (executor -> agent; the single SSH command argument,
+# arriving at the agent as SSH_ORIGINAL_COMMAND; built only from
+# validated tokens joined by spaces):
+#   check
+#   ban <mac-lowercase> <physical_ttl> <bss> [<bss>...]
+#   release <mac-lowercase> <bss> [<bss>...]
+# Each AP receives only its own BSSes, in request order. APs are
+# contacted in parallel (one thread each); one AP being down never
+# blocks a healthy AP. SSH is never retried.
+#
+# Agent responses are validated strictly (R80): stdout must be a
+# single line of JSON (no duplicate keys), the SSH exit code must
+# agree with the declared status (ok=0, partial/failed=1,
+# unknown=4), op/target_type/target must echo the request, and:
+#   ban/release: results must name exactly the units sent to that
+#     AP, in the same order, each success a bool, and the status
+#     must match the results (ok/partial/failed).
+#   check: units must be exactly that AP's expected unit set,
+#     config_ok must be a bool, a successful unit's targets must
+#     each be exactly {"type":"mac","value":<canonical unicast
+#     MAC>} with no duplicates, and a failed unit must carry no
+#     targets key.
+# Any violation, an ssh rc of 255, a timeout, or unparsable output
+# distrusts that AP only: its units report false (check: unknown
+# for those units) while other APs' verified results are kept.
+# If any AP reports config_ok:false, check is overall unknown
+# even when every unit was observed; the observations are kept.
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+from collections import namedtuple
+
+CONF_PATH = "/etc/activeban/fw-target.conf"
+PHYSICAL_TTL_CAP = 1800
+MAX_LOGICAL_TTL = 604800
+MAX_UNITS_JSON_BYTES = 4096
+MAX_UNIT_ID_CHARS = 256
+MAX_AGENT_STDOUT = 4 * 1024 * 1024
+SSH_CONNECT_TIMEOUT = 5
+
+MAC_RE = re.compile(r"^[0-9A-Fa-f]{2}(:[0-9A-Fa-f]{2}){5}$")
+# AP names become unit-id prefixes and key file names; BSS names go
+# on the wire. Both are restricted to a shell- and path-safe set.
+AP_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
+BSS_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
+USER_RE = re.compile(r"^[A-Za-z0-9._][A-Za-z0-9._-]{0,63}$")
+CONF_KEY_RE = re.compile(r"^(FLINT_[A-Z_]+)\s*=\s*(.*)$")
+KNOWN_KEYS = {"FLINT_APS", "FLINT_USER", "FLINT_KEY_DIR",
+              "FLINT_UNITS", "FLINT_GRACE", "FLINT_SSH_TIMEOUT"}
+
+
+class ConfigError(Exception):
+    """Configuration cannot be loaded or is inconsistent. The
+    executor fails closed: nothing is executed."""
+
+
+class AgentError(Exception):
+    """One AP's response could not be trusted (transport failure
+    or strict-validation violation). Only that AP is distrusted."""
+
+
+# op: check|ban|release; target_type: mac|ip|None; target:
+# canonical lowercase MAC, canonical IP string, or None; ttl: ban
+# only; units: requested unit ids (ban/release), else None.
+Parsed = namedtuple("Parsed", "op target_type target ttl units")
+
+
+class ArgError(ValueError):
+    """Bad argv. Carries whatever of the request could be
+    identified so the failure can still be reported in Unit IF
+    shape (results all false for the units that could be read,
+    [] otherwise)."""
+
+    def __init__(self, message, op=None, target_type=None,
+                 target=None, units=None):
+        super().__init__(message)
+        self.op = op
+        self.target_type = target_type
+        self.target = target
+        self.units = units
+
+
+def emit(status, code, **fields):
+    rec = {"status": status}
+    rec.update(fields)
+    print(json.dumps(rec))
+    return code
+
+
+def err(msg):
+    print("activeban-flint: %s" % msg, file=sys.stderr)
+
+
+# --- input validation -------------------------------------------------
+
+def canonical_mac(text):
+    """Canonical lowercase unicast MAC, or None. Multicast (which
+    includes broadcast) and the all-zero address are refused;
+    locally administered addresses are accepted."""
+    if not isinstance(text, str) or not MAC_RE.match(text):
+        return None
+    mac = text.lower()
+    first = int(mac[:2], 16)
+    if first & 0x01 or mac == "00:00:00:00:00:00":
+        return None
+    return mac
+
+
+def _parse_units(text, **ctx):
+    """--units value: a JSON list of distinct non-empty strings,
+    at most 4096 bytes overall, each id at most 256 chars with no
+    control characters. Unknown unit ids are accepted here and
+    fail per-unit later; empty / duplicate / malformed lists are
+    argument errors and nothing executes."""
+    try:
+        size = len(text.encode("utf-8", "surrogatepass"))
+    except (UnicodeEncodeError, AttributeError):
+        raise ArgError("--units is not encodable text", **ctx)
+    if size > MAX_UNITS_JSON_BYTES:
+        raise ArgError("--units exceeds %d bytes"
+                       % MAX_UNITS_JSON_BYTES, **ctx)
+    try:
+        units = json.loads(text)
+    except ValueError:
+        raise ArgError("--units is not valid JSON", **ctx)
+    if not isinstance(units, list) or not units \
+            or not all(isinstance(u, str)
+                       and 0 < len(u) <= MAX_UNIT_ID_CHARS
+                       and all(0x20 <= ord(c) != 0x7f
+                               and not 0xD800 <= ord(c) <= 0xDFFF
+                               for c in u)
+                       for u in units):
+        raise ArgError("--units must be a non-empty JSON list of "
+                       "unit id strings", **ctx)
+    if len(set(units)) != len(units):
+        # Report the distinct ids (all false) so the caller can
+        # see which units were meant, but execute nothing.
+        raise ArgError("--units contains duplicates",
+                       units=list(dict.fromkeys(units)), **ctx)
+    return units
+
+
+def _parse_ttl(text, **ctx):
+    """Decimal TTL, leading zeros normalised, 1..604800."""
+    if not re.fullmatch(r"[0-9]+", text or ""):
+        raise ArgError("bad ttl", **ctx)
+    digits = text.lstrip("0") or "0"
+    if len(digits) > 6:
+        raise ArgError("bad ttl", **ctx)
+    ttl = int(digits)
+    if ttl < 1 or ttl > MAX_LOGICAL_TTL:
+        raise ArgError("bad ttl", **ctx)
+    return ttl
+
+
+def parse_argv(argv):
+    """Validate the Unit IF contract. Returns Parsed or raises
+    ArgError (nothing has been touched at that point). An ip
+    target parses fine and is answered not_applicable by the
+    caller; any other target type is an argument error."""
+    if not argv:
+        raise ArgError("no operation")
+    op = argv[0]
+    if op == "check":
+        if len(argv) != 1:
+            raise ArgError("check takes no arguments", op=op)
+        return Parsed(op, None, None, None, None)
+    if op not in ("ban", "release"):
+        raise ArgError("unknown operation %r" % op, op=op)
+    usage = ("usage: ban <mac|ip> <target> <ttl> --units '[...]'"
+             if op == "ban" else
+             "usage: release <mac|ip> <target> --units '[...]'")
+    want = 6 if op == "ban" else 5
+    target_type = argv[1] if len(argv) > 1 else None
+    target = argv[2] if len(argv) > 2 else None
+    ctx = {"op": op, "target_type": target_type, "target": target}
+    if len(argv) != want or argv[-2] != "--units":
+        raise ArgError(usage, **ctx)
+    units = _parse_units(argv[-1], **ctx)
+    ctx["units"] = units
+    if target_type not in ("mac", "ip"):
+        raise ArgError("unsupported target type %r" % target_type,
+                       **ctx)
+    ttl = _parse_ttl(argv[3], **ctx) if op == "ban" else None
+    if target_type == "mac":
+        mac = canonical_mac(target)
+        if mac is None:
+            raise ArgError("bad mac target %r" % target, **ctx)
+        return Parsed(op, target_type, mac, ttl, units)
+    # ip target: validate the form so the echo is canonical, then
+    # the caller answers not_applicable without touching any AP.
+    import ipaddress
+    try:
+        addr = ipaddress.ip_address(target)
+    except ValueError:
+        raise ArgError("bad target ip %r" % target, **ctx)
+    return Parsed(op, target_type, str(addr), ttl, units)
+
+
+def emit_arg_error(e):
+    if e.op == "check":
+        return emit("failed", 1, op="check", units=[],
+                    error=str(e)[:300])
+    if e.op in ("ban", "release"):
+        return emit("failed", 1, op=e.op,
+                    target_type=e.target_type, target=e.target,
+                    results=[{"unit": u, "success": False}
+                             for u in (e.units or [])],
+                    error=str(e)[:300])
+    return emit("failed", 1, op=e.op, error=str(e)[:300])
+
+
+# --- configuration ----------------------------------------------------
+
+class Config(namedtuple("Config",
+                        "aps user key_dir units grace ssh_timeout")):
+    """aps: ordered {ap name: host}; units: expected unit ids in
+    FLINT_UNITS order."""
+
+    @property
+    def ap_units(self):
+        """{ap name: [unit ids in FLINT_UNITS order]}."""
+        out = {ap: [] for ap in self.aps}
+        for unit in self.units:
+            out[unit.split("/", 1)[0]].append(unit)
+        return out
+
+    def key_path(self, ap):
+        return os.path.join(self.key_dir, ap + ".key")
+
+    def known_hosts_path(self, ap):
+        return os.path.join(self.key_dir, ap + ".known_hosts")
+
+
+def _valid_host(host):
+    """Hostname or IP literal safe to place in an ssh destination.
+    inet_aton-style numeric forms (999.1.1.1, 127.1) are refused:
+    a resolver may read them as a different address than the
+    operator sees."""
+    if not host or len(host) > 253:
+        return False
+    if ":" in host:  # IPv6 literal
+        import ipaddress
+        try:
+            ipaddress.IPv6Address(host)
+            return True
+        except ValueError:
+            return False
+    labels = host.split(".")
+    if all(re.fullmatch(r"[0-9]+", label) for label in labels):
+        import ipaddress
+        try:
+            ipaddress.IPv4Address(host)
+            return True
+        except ValueError:
+            return False
+    for label in labels:
+        if not 1 <= len(label) <= 63 or label[0] == "-" \
+                or label[-1] == "-" \
+                or not re.fullmatch(r"[A-Za-z0-9-]+", label):
+            return False
+    return True
+
+
+def _conf_int(conf, key, default, lo, hi, path):
+    raw = conf.get(key)
+    if raw is None:
+        return default
+    if not re.fullmatch(r"[0-9]+", raw):
+        raise ConfigError("%s must be a decimal integer in %s"
+                          % (key, path))
+    digits = raw.lstrip("0") or "0"
+    if len(digits) > 10:
+        raise ConfigError("%s out of range %d..%d in %s"
+                          % (key, lo, hi, path))
+    value = int(digits)
+    if not lo <= value <= hi:
+        raise ConfigError("%s out of range %d..%d in %s"
+                          % (key, lo, hi, path))
+    return value
+
+
+def load_config(path):
+    """Parse and fully validate the FLINT_* configuration, or
+    raise ConfigError. Validation is all-or-nothing: any
+    inconsistency fails the whole configuration before any SSH
+    connection is attempted (fail-closed, no fallback)."""
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            lines = fh.read().splitlines()
+    except (OSError, UnicodeDecodeError) as exc:
+        raise ConfigError("cannot read config %s: %s" % (path, exc))
+    conf = {}
+    for line in lines:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        m = CONF_KEY_RE.match(stripped)
+        if not m:
+            if stripped.startswith("FLINT_"):
+                raise ConfigError("malformed FLINT_* line in %s"
+                                  % path)
+            continue  # other executors' keys share this file
+        key, value = m.group(1), m.group(2).strip()
+        if key not in KNOWN_KEYS:
+            raise ConfigError("unknown key %s in %s" % (key, path))
+        if key in conf:
+            raise ConfigError("duplicate key %s in %s" % (key, path))
+        if len(value) >= 2 and value[0] == value[-1] \
+                and value[0] in "\"'":
+            value = value[1:-1]
+        conf[key] = value
+
+    for key in ("FLINT_APS", "FLINT_USER", "FLINT_KEY_DIR",
+                "FLINT_UNITS"):
+        if not conf.get(key):
+            raise ConfigError("%s missing or empty in %s"
+                              % (key, path))
+
+    aps = {}
+    seen_hosts = {}
+    for pair in conf["FLINT_APS"].split():
+        name, sep, host = pair.partition("=")
+        if not sep or not AP_NAME_RE.match(name) or ".." in name:
+            raise ConfigError("bad FLINT_APS entry %r in %s "
+                              "(want name=host)" % (pair, path))
+        if name in aps:
+            raise ConfigError("duplicate AP name %r in %s"
+                              % (name, path))
+        if not _valid_host(host):
+            raise ConfigError("bad host for AP %r in %s"
+                              % (name, path))
+        if host.lower() in seen_hosts:
+            raise ConfigError("duplicate host %r for APs %r and %r "
+                              "in %s" % (host, seen_hosts[host.lower()],
+                                         name, path))
+        aps[name] = host
+        seen_hosts[host.lower()] = name
+
+    user = conf["FLINT_USER"]
+    if not USER_RE.match(user):
+        raise ConfigError("bad FLINT_USER in %s" % path)
+
+    key_dir = conf["FLINT_KEY_DIR"]
+    if not os.path.isabs(key_dir) \
+            or any(ord(c) < 0x20 or ord(c) == 0x7f for c in key_dir):
+        raise ConfigError("FLINT_KEY_DIR must be an absolute path "
+                          "in %s" % path)
+    for ap in aps:
+        for suffix in (".key", ".known_hosts"):
+            candidate = os.path.join(key_dir, ap + suffix)
+            if not os.path.isfile(candidate) \
+                    or not os.access(candidate, os.R_OK):
+                raise ConfigError(
+                    "missing or unreadable %s for AP %r "
+                    "(per-AP key and pinned known_hosts are "
+                    "required; no fallback)" % (candidate, ap))
+
+    units = conf["FLINT_UNITS"].split()
+    if not units:
+        raise ConfigError("FLINT_UNITS names zero units in %s"
+                          % path)
+    seen_units = set()
+    for unit in units:
+        ap, sep, bss = unit.partition("/")
+        if not sep or "/" in bss or not BSS_RE.match(bss) \
+                or ".." in bss:
+            raise ConfigError("bad unit id %r in FLINT_UNITS in %s "
+                              "(want <ap>/<bss>)" % (unit, path))
+        if ap not in aps:
+            raise ConfigError("unit %r names unregistered AP %r "
+                              "in %s" % (unit, ap, path))
+        if unit in seen_units:
+            raise ConfigError("duplicate unit %r in FLINT_UNITS "
+                              "in %s" % (unit, path))
+        seen_units.add(unit)
+    owned = {unit.split("/", 1)[0] for unit in units}
+    for ap in aps:
+        if ap not in owned:
+            raise ConfigError("AP %r owns no unit in FLINT_UNITS "
+                              "in %s" % (ap, path))
+
+    grace = _conf_int(conf, "FLINT_GRACE", 60, 0, PHYSICAL_TTL_CAP,
+                      path)
+    ssh_timeout = _conf_int(conf, "FLINT_SSH_TIMEOUT", 20, 1, 3600,
+                            path)
+    return Config(aps=aps, user=user, key_dir=key_dir, units=units,
+                  grace=grace, ssh_timeout=ssh_timeout)
+
+
+# --- agent transport ----------------------------------------------------
+
+def ssh_args(cfg, ap, wire):
+    """The ssh argv for one AP. Per-AP dedicated key and pinned
+    known_hosts (R78); IdentitiesOnly + BatchMode keep ssh from
+    offering any other credential or prompting."""
+    return ["ssh",
+            "-i", cfg.key_path(ap),
+            "-o", "BatchMode=yes",
+            "-o", "StrictHostKeyChecking=yes",
+            "-o", "UserKnownHostsFile=%s" % cfg.known_hosts_path(ap),
+            "-o", "GlobalKnownHostsFile=/dev/null",
+            "-o", "IdentitiesOnly=yes",
+            "-o", "ConnectTimeout=%d" % SSH_CONNECT_TIMEOUT,
+            "-o", "LogLevel=ERROR",
+            "%s@%s" % (cfg.user, cfg.aps[ap]),
+            wire]
+
+
+def _run_ap(cfg, ap, wire, run):
+    """(rc, stdout) from one AP's agent, or AgentError. The wire
+    string is the single command argument, built only from
+    validated tokens, so SSH_ORIGINAL_COMMAND on the AP is exactly
+    this string. No retry."""
+    try:
+        r = run(ssh_args(cfg, ap, wire), capture_output=True,
+                text=True, timeout=cfg.ssh_timeout)
+    except subprocess.TimeoutExpired:
+        raise AgentError("ssh to AP %s timed out after %ds"
+                         % (ap, cfg.ssh_timeout))
+    except Exception as exc:
+        raise AgentError("cannot run ssh to AP %s: %s" % (ap, exc))
+    if r.stderr:
+        err("AP %s: %s" % (ap, r.stderr.strip()[:300]))
+    if r.returncode == 255:
+        raise AgentError("ssh to AP %s failed (rc=255)" % ap)
+    return r.returncode, r.stdout or ""
+
+
+def _run_aps(cfg, wires, run):
+    """Run {ap: wire} in parallel, one thread per AP.
+    Returns {ap: (rc, stdout) or AgentError}; one AP's failure or
+    slowness never blocks or discards another AP's result."""
+    results = {}
+    lock = threading.Lock()
+
+    def worker(ap, wire):
+        try:
+            outcome = _run_ap(cfg, ap, wire, run)
+        except AgentError as exc:
+            outcome = exc
+        except Exception as exc:  # never lose the other APs
+            outcome = AgentError("AP %s: %s" % (ap, exc))
+        with lock:
+            results[ap] = outcome
+
+    threads = [threading.Thread(target=worker, args=(ap, wire),
+                                 daemon=True)
+               for ap, wire in wires.items()]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    return results
+
+
+# --- agent response validation (R80) -------------------------------------
+
+def _no_duplicate_keys(pairs):
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError("duplicate JSON key %r" % key)
+        obj[key] = value
+    return obj
+
+
+def _agent_json(ap, rc, stdout):
+    """The agent's single-line JSON object, or AgentError."""
+    if len(stdout) > MAX_AGENT_STDOUT:
+        raise AgentError("AP %s response too large" % ap)
+    text = stdout[:-1] if stdout.endswith("\n") else stdout
+    if not text.strip() or "\n" in text or "\r" in text:
+        raise AgentError("AP %s response is not a single JSON line"
+                         % ap)
+    try:
+        rec = json.loads(text,
+                         object_pairs_hook=_no_duplicate_keys)
+    except ValueError as exc:
+        raise AgentError("AP %s response is not valid JSON: %s"
+                         % (ap, exc))
+    if not isinstance(rec, dict):
+        raise AgentError("AP %s response is not a JSON object" % ap)
+    status = rec.get("status")
+    want_rc = {"ok": 0, "partial": 1, "failed": 1,
+               "unknown": 4}.get(status)
+    if want_rc is None or rc != want_rc:
+        raise AgentError("AP %s rc=%d disagrees with status %r"
+                         % (ap, rc, status))
+    return rec
+
+
+def _validate_check_response(ap, rc, stdout, expected_units):
+    """({unit: targets-or-None}, config_ok, status) for one AP.
+    targets is a sorted list of canonical MACs for a successfully
+    observed unit, None for a failed unit. Raises AgentError on
+    any contract violation; the caller then distrusts the whole
+    AP."""
+    rec = _agent_json(ap, rc, stdout)
+    if rec.get("op") != "check" \
+            or rec.get("status") not in ("ok", "unknown"):
+        raise AgentError("AP %s check response has wrong op/status"
+                         % ap)
+    config_ok = rec.get("config_ok")
+    if not isinstance(config_ok, bool):
+        raise AgentError("AP %s check config_ok is not a bool" % ap)
+    units = rec.get("units")
+    if not isinstance(units, list):
+        raise AgentError("AP %s check units is not a list" % ap)
+    # The agent knows only its local BSS names; map them back to
+    # this executor's unit ids ("<ap>/<bss>").
+    bss_to_unit = {u.split("/", 1)[1]: u for u in expected_units}
+    observed = {}
+    for item in units:
+        if not isinstance(item, dict) \
+                or not isinstance(item.get("unit"), str) \
+                or not isinstance(item.get("success"), bool):
+            raise AgentError("AP %s check unit entry is malformed"
+                             % ap)
+        unit = bss_to_unit.get(item["unit"])
+        if unit is None:
+            raise AgentError("AP %s check names unexpected BSS %r"
+                             % (ap, item["unit"]))
+        if unit in observed:
+            raise AgentError("AP %s check repeats unit %r"
+                             % (ap, unit))
+        if not item["success"]:
+            if "targets" in item:
+                raise AgentError("AP %s failed unit %r carries "
+                                 "targets" % (ap, unit))
+            observed[unit] = None
+            continue
+        targets = item.get("targets")
+        if not isinstance(targets, list):
+            raise AgentError("AP %s unit %r success without a "
+                             "targets list" % (ap, unit))
+        macs = []
+        for target in targets:
+            if not isinstance(target, dict) \
+                    or set(target) != {"type", "value"} \
+                    or target.get("type") != "mac":
+                raise AgentError("AP %s unit %r target is not "
+                                 "exactly {type: mac, value}"
+                                 % (ap, unit))
+            mac = canonical_mac(target.get("value"))
+            if mac is None:
+                raise AgentError("AP %s unit %r target value is "
+                                 "not a canonical unicast MAC"
+                                 % (ap, unit))
+            macs.append(mac)
+        if len(set(macs)) != len(macs):
+            raise AgentError("AP %s unit %r targets contain "
+                             "duplicates" % (ap, unit))
+        observed[unit] = sorted(macs)
+    if set(observed) != set(expected_units):
+        raise AgentError("AP %s check units %r do not match the "
+                         "expected set %r"
+                         % (ap, sorted(observed),
+                            sorted(expected_units)))
+    return observed, config_ok, rec["status"]
+
+
+def _validate_op_response(ap, rc, stdout, parsed, expected_units):
+    """{unit: bool} for one AP's ban/release, or AgentError.
+    Results must name exactly the units sent to this AP, in the
+    same order, and the status must match the results."""
+    rec = _agent_json(ap, rc, stdout)
+    if rec.get("op") != parsed.op \
+            or rec.get("target_type") != "mac" \
+            or rec.get("target") != parsed.target:
+        raise AgentError("AP %s %s response does not echo the "
+                         "request" % (ap, parsed.op))
+    results = rec.get("results")
+    if not isinstance(results, list) \
+            or [r.get("unit") if isinstance(r, dict) else None
+                for r in results] \
+            != [u.split("/", 1)[1] for u in expected_units] \
+            or not all(isinstance(r.get("success"), bool)
+                       for r in results):
+        raise AgentError("AP %s %s results do not match the "
+                         "requested units in order"
+                         % (ap, parsed.op))
+    successes = [r["success"] for r in results]
+    derived = ("ok" if all(successes)
+               else "partial" if any(successes) else "failed")
+    if rec.get("status") != derived:
+        raise AgentError("AP %s status %r disagrees with its "
+                         "results (%s)"
+                         % (ap, rec.get("status"), derived))
+    return dict(zip(expected_units, successes))
+
+
+# --- operations -----------------------------------------------------------
+
+def do_check(cfg, run):
+    ap_units = cfg.ap_units
+    outcomes = _run_aps(cfg, {ap: "check" for ap in cfg.aps}, run)
+    observed = {}   # unit -> sorted MAC list, or None if failed
+    errors = {}     # unit -> diagnostic for failed units
+    problems = []
+    all_ok = True
+    for ap in cfg.aps:
+        outcome = outcomes[ap]
+        try:
+            if isinstance(outcome, AgentError):
+                raise outcome
+            rc, stdout = outcome
+            ap_observed, config_ok, status = \
+                _validate_check_response(ap, rc, stdout,
+                                         ap_units[ap])
+        except AgentError as exc:
+            all_ok = False
+            problems.append(str(exc))
+            err(str(exc))
+            for unit in ap_units[ap]:
+                observed[unit] = None
+                errors[unit] = str(exc)[:200]
+            continue
+        observed.update(ap_observed)
+        if status != "ok":
+            all_ok = False
+            problems.append("AP %s reported check %s" % (ap, status))
+        if not config_ok:
+            # Observation kept, but the AP's own configuration is
+            # anomalous: overall unknown, never ok.
+            all_ok = False
+            problems.append("AP %s reported config_ok:false" % ap)
+        for unit, targets in ap_observed.items():
+            if targets is None:
+                all_ok = False
+                errors[unit] = "unit not observable on AP %s" % ap
+    units = []
+    for unit in cfg.units:
+        targets = observed[unit]
+        if targets is None:
+            units.append({"unit": unit, "success": False,
+                          "error": errors.get(unit, "unknown")})
+        else:
+            units.append({"unit": unit, "success": True,
+                          "targets": [{"type": "mac", "value": mac}
+                                      for mac in targets]})
+    if all_ok:
+        return emit("ok", 0, op="check", units=units)
+    return emit("unknown", 4, op="check", units=units,
+                error="; ".join(problems)[:500]
+                or "some units unobservable")
+
+
+def do_ban_release(cfg, parsed, run):
+    known = set(cfg.units)
+    # Group the requested known units per AP, preserving request
+    # order within each AP (the agent must answer in that order).
+    per_ap = {}
+    for unit in parsed.units:
+        if unit in known:
+            per_ap.setdefault(unit.split("/", 1)[0], []).append(unit)
+    wires = {}
+    for ap, units in per_ap.items():
+        bsses = [unit.split("/", 1)[1] for unit in units]
+        if parsed.op == "ban":
+            physical = min(parsed.ttl + cfg.grace, PHYSICAL_TTL_CAP)
+            wires[ap] = "ban %s %d %s" % (parsed.target, physical,
+                                          " ".join(bsses))
+        else:
+            wires[ap] = "release %s %s" % (parsed.target,
+                                           " ".join(bsses))
+    outcomes = _run_aps(cfg, wires, run) if wires else {}
+    verdicts = {}
+    for ap, units in per_ap.items():
+        outcome = outcomes[ap]
+        try:
+            if isinstance(outcome, AgentError):
+                raise outcome
+            rc, stdout = outcome
+            verdicts.update(_validate_op_response(
+                ap, rc, stdout, parsed, units))
+        except AgentError as exc:
+            # Distrust this AP only; other APs' verified results
+            # (partial success) are kept, with no rollback.
+            err(str(exc))
+            for unit in units:
+                verdicts[unit] = False
+    results = [{"unit": unit,
+                "success": bool(verdicts.get(unit, False))}
+               for unit in parsed.units]
+    if all(r["success"] for r in results):
+        status, code = "ok", 0
+    elif any(r["success"] for r in results):
+        status, code = "partial", 1
+    else:
+        status, code = "failed", 1
+    return emit(status, code, op=parsed.op,
+                target_type=parsed.target_type,
+                target=parsed.target, results=results)
+
+
+def main(argv, run=subprocess.run, conf_path=None):
+    try:
+        parsed = parse_argv(argv)
+    except ArgError as e:
+        return emit_arg_error(e)
+    # An ip target needs no AP state: answer locally, without
+    # loading configuration or depending on any AP being up.
+    if parsed.target_type == "ip":
+        return emit("not_applicable", 3, op=parsed.op,
+                    target_type=parsed.target_type,
+                    target=parsed.target,
+                    results=[{"unit": u, "success": False}
+                             for u in parsed.units],
+                    error="flint-kick bans mac targets only")
+    if conf_path is None:
+        conf_path = os.environ.get("ACTIVEBAN_TARGET_CONF",
+                                   CONF_PATH)
+    try:
+        cfg = load_config(conf_path)
+    except ConfigError as exc:
+        err(str(exc))
+        if parsed.op == "check":
+            return emit("unknown", 4, op="check", units=[],
+                        error=str(exc)[:300])
+        return emit("failed", 1, op=parsed.op,
+                    target_type=parsed.target_type,
+                    target=parsed.target,
+                    results=[{"unit": u, "success": False}
+                             for u in parsed.units],
+                    error=str(exc)[:300])
+    if parsed.op == "check":
+        return do_check(cfg, run)
+    return do_ban_release(cfg, parsed, run)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
