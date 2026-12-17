@@ -3900,8 +3900,12 @@ class Daemon:
             # R28: 確定状態が不明な間は命令受付を拒否する。
             # status / pending の読み取りは許可する。
             self.log.write("refuse_state_unconfirmed", cmd=cmd)
+            # R99-1: transient state failure, not a definitive
+            # refusal -- senders must keep the report and resend it
+            # (same report_id) once the state is confirmed again.
             return {"ok": False, "error": "state commit unconfirmed; "
-                    "command refused until state can be reloaded"}
+                    "command refused until state can be reloaded",
+                    "retryable": True, "accepted": []}
         if cmd == "status":
             data = copy.deepcopy(self.state.data)
             bans = []

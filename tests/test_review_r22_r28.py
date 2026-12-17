@@ -456,6 +456,10 @@ with tempfile.TemporaryDirectory() as tmp:
     res = d.handle("machine", {"cmd": "report", "mac": MAC,
                                "trigger": "behavior", "ttl": 3600})
     check("R28 halted: report refused", not res["ok"])
+    # R99-1: the refusal is transient -- senders must retry with
+    # the same report_id, not record a definitive refusal.
+    check("R99-1 halted: report refusal is retryable",
+          res.get("retryable") is True and res.get("accepted") == [])
     check("R28 halted: in-memory command unchanged",
           "pihole" in d.state.data["bans"].get(MAC, {}))
     res = d.handle("human", {"cmd": "status"})
