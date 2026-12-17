@@ -222,6 +222,11 @@ class Log:
 # として認証情報通信を一切実行しない。HTTP を許すかどうかは宛先
 # ごとの既存契約に従う: Nextcloud は HTTPS のみ（docs/integration.md
 # の契約）、Pi-hole は http/https 両方可（Docker の 8100/8443）。
+# 検証済み URL への通信でも自動リダイレクトは追わない（R101）:
+# Location は設定時検証を通らず、urllib の既定動作は別ホストや
+# HTTPS→HTTP へも Authorization を保持したまま追随するため。
+# 設定には最終 URL を指定する。3xx は通常の通信失敗として扱い、
+# 既存の失敗処理（Talk spool、LLM 検証保留、Unit 失敗）に倒す。
 
 def _valid_url_host(host):
     """ホスト名または IP リテラルとして有効か。単一ラベルの LAN 名
@@ -315,6 +320,26 @@ def validate_base_url(value, allowed_schemes):
         (scheme, netloc, parts.path.rstrip("/"), "", ""))
 
 
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """リダイレクト要求を作らない: 3xx は HTTPError になる。
+    同一オリジンでも追わない（最終 URL を設定する契約）。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def open_no_redirect(req, timeout, context=None):
+    """認証付き HTTP 要求を自動リダイレクトなしで開く。
+    context は TLS 検証方針（None なら urllib 既定の検証）。
+    3xx 応答では後続要求を一切出さず HTTPError を送出する。"""
+    handlers = [_NoRedirectHandler()]
+    if context is not None:
+        handlers.append(
+            urllib.request.HTTPSHandler(context=context))
+    opener = urllib.request.build_opener(*handlers)
+    return opener.open(req, timeout=timeout)
+
+
 # ---------------- Nextcloud Talk 通知（スプール付き） ----------------
 
 def load_nc_conf(log):
@@ -389,14 +414,21 @@ class Talker:
         req.add_header("OCS-APIRequest", "true")
         req.add_header("Content-Type", "application/json")
         try:
-            with urllib.request.urlopen(req, timeout=15) as resp:
+            with open_no_redirect(req, timeout=15) as resp:
                 return resp.status in (200, 201)
         except Exception as e:  # 通知失敗はスプールへ（アラートを消さない）
             # 障害が続く間、失敗ログは5分に1回まで（tick の flush が
-            # 5秒ごとに再試行してもログが溢れないように）
+            # 5秒ごとに再試行してもログが溢れないように）。
+            # リダイレクト拒否（R101）は Location を記録せず、
+            # 最終 URL 設定の案内だけを残す。
             if now() - self._last_fail_log >= 300:
                 self._last_fail_log = now()
-                self.log.write("talk_fail", error=str(e)[:200])
+                error = str(e)
+                if isinstance(e, urllib.error.HTTPError) \
+                        and 300 <= e.code < 400:
+                    error += (" (redirect refused; configure the "
+                              "final base_url)")
+                self.log.write("talk_fail", error=error[:200])
             return False
 
     def notify(self, text):
@@ -5182,7 +5214,10 @@ def verify_loop(once=False):
             req.add_header("Authorization", "Bearer " + api_key)
             req.add_header("Content-Type", "application/json")
             try:
-                with urllib.request.urlopen(req, timeout=60) as resp:
+                # Bearer 認証付き。リダイレクト先へ鍵を渡さない
+                # （R101 と同じ契約）。3xx は検証失敗として
+                # バンを維持し、次回再試行する。
+                with open_no_redirect(req, timeout=60) as resp:
                     out = json.loads(resp.read().decode())
                 verdict = json.loads(out["choices"][0]["message"]["content"])
                 verdict_msg = {

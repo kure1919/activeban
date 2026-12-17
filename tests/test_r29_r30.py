@@ -725,7 +725,7 @@ with tempfile.TemporaryDirectory() as tmp:
               open(activeban.LLM_CONF, "w"))
     calls = []
     orig_call = activeban.call
-    orig_urlopen = activeban.urllib.request.urlopen
+    orig_open = activeban.open_no_redirect
     activeban.call = lambda msg: (calls.append(msg) or {
         "ok": True, "pending": [{
             "mac": MAC, "req": "r1", "gen": 1, "executor": "pihole",
@@ -733,7 +733,7 @@ with tempfile.TemporaryDirectory() as tmp:
             "reports": [{"detector_id": "det-a"}],
             "reports_truncated": False, "device": {},
             "history": []}]})
-    activeban.urllib.request.urlopen = lambda *a, **k: (
+    activeban.open_no_redirect = lambda *a, **k: (
         _ for _ in ()).throw(AssertionError("LLM must not be called"))
     try:
         activeban.verify_loop(once=True)
@@ -741,7 +741,7 @@ with tempfile.TemporaryDirectory() as tmp:
               len(calls) == 1 and calls[0]["cmd"] == "pending")
     finally:
         activeban.call = orig_call
-        activeban.urllib.request.urlopen = orig_urlopen
+        activeban.open_no_redirect = orig_open
 
 print("%d/%d passed" % (passed, passed + failed))
 sys.exit(1 if failed else 0)

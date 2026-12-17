@@ -186,7 +186,7 @@ def run_verify_loop(d, decide):
     payloads = []
     ipc = []
     orig_call = activeban.call
-    orig_urlopen = activeban.urllib.request.urlopen
+    orig_open = activeban.open_no_redirect
 
     def fake_call(msg):
         ipc.append(msg)
@@ -212,12 +212,12 @@ def run_verify_loop(d, decide):
         return Resp()
 
     activeban.call = fake_call
-    activeban.urllib.request.urlopen = fake_urlopen
+    activeban.open_no_redirect = fake_urlopen
     try:
         activeban.verify_loop(once=True)
     finally:
         activeban.call = orig_call
-        activeban.urllib.request.urlopen = orig_urlopen
+        activeban.open_no_redirect = orig_open
     return payloads, ipc
 
 

@@ -116,7 +116,13 @@
 #                    host, no userinfo, no query/fragment, a valid
 #                    port when present. An invalid URL is a
 #                    configuration error: nothing executes and no
-#                    credential is sent to any instance.
+#                    credential is sent to any instance. Redirects
+#                    are never followed (R101): a Location header
+#                    bypasses the load-time validation, and urllib
+#                    would carry the password / X-FTL-SID to another
+#                    host or downgrade https to http. Configure the
+#                    final URL; a 3xx reply fails that unit like any
+#                    other request failure.
 #   PIHOLE_PASSWORD  the Pi-hole API password used on all instances:
 #                    an application password (Settings > API) is the
 #                    right credential; the web password also works.
@@ -288,6 +294,11 @@ def ip_targets_enabled(conf):
 # is a configuration error and no credential is sent anywhere.
 # Whether http is allowed follows each destination's existing
 # contract: Pi-hole allows http/https, Nextcloud is https only.
+# Requests to the validated URL never follow redirects (R101):
+# the Location is not validated, and urllib's default would keep
+# the password / X-FTL-SID across hosts and https->http
+# downgrades. Configure the final URL; a 3xx reply is an ordinary
+# request failure for that unit.
 def _valid_url_host(host):
     """A valid hostname or IP literal. Single-label LAN names
     ("pihole") and a trailing-dot FQDN are fine; underscores and
@@ -380,6 +391,28 @@ def validate_base_url(value, allowed_schemes):
         netloc += ":%d" % port
     return urlunsplit(
         (scheme, netloc, parts.path.rstrip("/"), "", ""))
+
+
+class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Never build a follow-up request: a 3xx reply surfaces as
+    HTTPError. Same-origin redirects are refused too (configure
+    the final URL)."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+def open_no_redirect(req, timeout, context=None):
+    """Open an authenticated request without following redirects.
+    context is the TLS policy decided at load (None only for an
+    http instance, where no TLS handler is needed). A 3xx reply
+    raises HTTPError and no follow-up request is sent."""
+    handlers = [_NoRedirectHandler()]
+    if context is not None:
+        handlers.append(
+            urllib.request.HTTPSHandler(context=context))
+    opener = urllib.request.build_opener(*handlers)
+    return opener.open(req, timeout=timeout)
 
 
 def tls_context(conf, instances, conf_path):
@@ -590,10 +623,18 @@ class Pihole:
         req = urllib.request.Request(url, data=data, headers=headers,
                                      method=method)
         try:
-            with urllib.request.urlopen(req, timeout=self._timeout(),
-                                        context=self.ctx) as resp:
+            with open_no_redirect(req, timeout=self._timeout(),
+                                  context=self.ctx) as resp:
                 raw = resp.read()
         except urllib.error.HTTPError as exc:
+            if 300 <= exc.code < 400:
+                # Redirect refused (R101). Never echo the
+                # server-supplied Location; name the remedy.
+                exc.close()
+                raise PiholeError(
+                    "HTTP %d redirect refused (redirects are not "
+                    "followed for authenticated requests; "
+                    "configure the final instance URL)" % exc.code)
             detail = ""
             try:
                 parsed = json.loads(exc.read().decode("utf-8", "replace"))

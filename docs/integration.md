@@ -565,7 +565,11 @@ Pi-hole instance URLs are validated at configuration load: `http` or
 `https` (the existing contract; `http` sends the password in
 cleartext), a valid hostname or IP literal, no userinfo, query, or
 fragment. An invalid URL is a configuration error — nothing executes
-and no credential is sent to any instance. For `https`, TLS
+and no credential is sent to any instance. Redirects are never
+followed (a `Location` would bypass that validation and could carry
+the password or session id to another host, or downgrade `https` to
+`http`): configure the final instance URL, and a 3xx reply fails
+that unit like any other request failure. For `https`, TLS
 verification is on by default against the OS standard trust store.
 Exactly one verification choice applies: the OS store (default, or
 spelled `PIHOLE_TLS_VERIFY="system"`), a named CA file
@@ -642,6 +646,10 @@ invalid `base_url` — or any other malformed field — is a configuration
 error: the daemon logs `talk_config_error`, sends no credential
 anywhere, and notifications spool until the file is fixed and the
 daemon restarted. TLS is verified against the OS trust store.
+Redirects are never followed (a `Location` would bypass the URL
+validation and could carry the Basic credential to another host or
+downgrade to `http`): configure the final `base_url`; a 3xx reply
+is a delivery failure and the notification spools as usual.
 
 `llm.json`:
 

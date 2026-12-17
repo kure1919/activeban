@@ -21,6 +21,9 @@ clients replies make only that unit unobservable, never a
 successful empty set or a mistaken create/release success),
 instance-URL validation at configuration load (invalid scheme/
 host/userinfo is a configuration error and no credential is sent),
+redirect refusal (R101: a 3xx reply, cross-instance or
+same-origin, fails that unit and no follow-up request carries the
+password or X-FTL-SID to the Location),
 and TLS verification (OS trust store by default, PIHOLE_CACERT for
 a named CA, PIHOLE_TLS_VERIFY=off only as an explicit warned
 opt-out, never an automatic fallback).
@@ -59,6 +62,8 @@ class FakePihole:
         self.domains = []          # deny/regex entries
         self.clients = []          # {"client","comment","groups"}
         self.fail = set()          # {(method, path_prefix)} -> HTTP 500
+        self.redirects = {}        # (method, path) -> (code, Location)
+        self.seen = []             # (method, path, X-FTL-SID) received
         self.override = {}         # GET path -> raw JSON-able reply
                                    # (R94 malformed-response tests);
                                    # bytes are sent as the raw body
@@ -120,6 +125,20 @@ class FakePihole:
                 fake.requests += 1
                 parsed = urllib.parse.urlparse(self.path)
                 path = parsed.path
+                fake.seen.append(
+                    (method, path, self.headers.get("X-FTL-SID")))
+                redir = fake.redirects.get((method, path))
+                if redir is not None:
+                    code, location = redir
+                    length = int(
+                        self.headers.get("Content-Length") or 0)
+                    if length:
+                        self.rfile.read(length)
+                    self.send_response(code)
+                    self.send_header("Location", location)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
                 for (m, prefix) in list(fake.fail):
                     if m == method and path.startswith(prefix):
                         return self._error(500, "injected failure")
@@ -301,6 +320,9 @@ class Ctx:
     def run(self, *args):
         env = dict(os.environ)
         env["ACTIVEBAN_TARGET_CONF"] = self.conf
+        # The executor's opener honours proxy variables; the fake
+        # instances are local and must be reached directly.
+        env["no_proxy"] = env["NO_PROXY"] = "127.0.0.1"
         proc = subprocess.run([sys.executable, EXECUTOR] + list(args),
                               capture_output=True, text=True, env=env,
                               timeout=60)
@@ -1364,8 +1386,78 @@ def test_invalid_instance_url_is_configuration_error():
         ctx.close()
 
 
+def test_redirect_refused_no_followup_request():
+    # R101: a 3xx reply is a unit failure, never followed. The
+    # Location (another instance here; an https->http downgrade
+    # is the same mechanism) receives no request, so neither the
+    # login password nor the X-FTL-SID can leak to it, and the
+    # redirect target's reply is never read as this unit's result.
+    ctx = Ctx(nfakes=2)
+    try:
+        origin, target = ctx.fakes
+        # Login redirect: ban fails that unit, target untouched.
+        origin.redirects[("POST", "/api/auth")] = (
+            302, target.url + "/api/auth")
+        rc, payload, _o, _e = ctx.ban(units=[ctx.units[0]])
+        check("redirect login: ban rc=1 failed",
+              rc == 1 and payload["status"] == "failed"
+              and results_of(payload) == [(ctx.units[0], False)])
+        check("redirect login: error names redirect refusal",
+              "redirect refused"
+              in payload["results"][0].get("error", ""))
+        check("redirect login: no follow-up to Location",
+              target.requests == 0
+              and target.client_entry(MAC) is None
+              and target.group_id(GROUP) is None)
+        check("redirect login: nothing created on origin either",
+              origin.client_entry(MAC) is None
+              and origin.group_id(GROUP) is None)
+        # Authenticated-read redirect: login succeeds, the GET
+        # carrying X-FTL-SID is answered 307 to the other
+        # instance. check must report the unit unknown (never a
+        # successful empty observation from the target's reply).
+        origin.redirects.clear()
+        origin.redirects[("GET", "/api/groups")] = (
+            307, target.url + "/api/groups")
+        # check covers every configured unit, so configure only
+        # the origin: any request to target can then only be a
+        # followed redirect.
+        _set_conf(ctx, instances=[(ctx.units[0], origin.url)])
+        rc, payload, _o, _e = ctx.check()
+        unit = unit_of(payload, ctx.units[0])
+        check("redirect read: check rc=4, unit unknown",
+              rc == 4 and payload["status"] == "unknown"
+              and unit["success"] is False
+              and "redirect refused" in unit.get("error", ""))
+        check("redirect read: sid sent to origin only",
+              any(m == "GET" and p == "/api/groups" and sid
+                  for m, p, sid in origin.seen)
+              and target.requests == 0)
+        # Same-origin redirect is refused too (final-URL
+        # contract): login + groups + logout only, no follow-up
+        # to the redirected path.
+        origin.redirects[("GET", "/api/groups")] = (
+            302, origin.url + "/api/groups-elsewhere")
+        before = origin.requests
+        rc, payload, _o, _e = ctx.run("check")
+        check("redirect same-origin: refused, no follow-up",
+              rc == 4 and origin.requests == before + 3
+              and not any(p == "/api/groups-elsewhere"
+                          for _m, p, _sid in origin.seen))
+        # Recovery: with the redirect gone the unit works again
+        # (existing failure handling, no state poisoned).
+        origin.redirects.clear()
+        rc, payload, _o, err = ctx.ban(units=[ctx.units[0]])
+        check("redirect cleared: ban succeeds again",
+              rc == 0 and payload["status"] == "ok"
+              and banned(origin), err)
+    finally:
+        ctx.close()
+
+
 def _load_executor_module():
     import importlib.machinery
+    import importlib.util
     loader = importlib.machinery.SourceFileLoader(
         "activeban_pihole", EXECUTOR)
     spec = importlib.util.spec_from_loader(loader.name, loader)
