@@ -17,17 +17,27 @@ update the provenance commit above, and run both test suites
 (drift2alert tests/ and activeban tests/). Do not edit the vendored
 body locally; fixes belong upstream in drift2alert first, then sync.
 
+2026-12-17: local-prefix lookup failure handling synced with
+drift2alert commit 006182c (identical change applied to both copies).
+Note the bodies have otherwise diverged since the copy above:
+router-neighbor history (R45) exists only here, Resolver.resolve_current
+(R73) only upstream, and the provenance commit predates drift2alert's
+history rewrite, so it no longer resolves there.
+
 Note: MAC addresses in this module are lowercase. Callers that use
 uppercase MACs (activeban) must normalize at the boundary.
 """
 
 import ipaddress
 import json
+import logging
 import os
 import re
 import subprocess
 from dataclasses import dataclass
 from typing import Optional
+
+log = logging.getLogger(__name__)
 
 _MAC_RE = re.compile(r"^[0-9a-f]{2}(:[0-9a-f]{2}){5}$")
 
@@ -242,20 +252,28 @@ def parse_neigh_json(text, local_prefixes=None):
     - lladdr が無い・形式が違う行は捨てる（IPv6 は対象外。NDP は別段）。
     - FAILED / INCOMPLETE は候補にしない。
     - STALE のみのエントリは stale 側へ。新鮮な状態が1つでもあれば fresh。
-    - local_prefixes が与えられれば、直接接続セグメント内のアドレスだけを
-      残す（他インタフェース越しに学んだエントリの混入を防ぐ）。
+    - 直接接続セグメント（local_prefixes）内のアドレスだけを残す
+      （他インタフェース越しに学んだエントリの混入を防ぐ）。
+      local_prefixes=None は「取得失敗で不明」、[] は「正常に取得できたが
+      IPv4 セグメント無し」。どちらも候補なし（fail-closed）で、
+      「絞り込みなし」には決して倒さない。有効なプレフィックスが
+      1つも無い場合も同じ。
     """
     fresh, stale = {}, {}
-    try:
-        entries = json.loads(text)
-    except Exception:
-        return fresh, stale
     nets = []
     for p in local_prefixes or []:
         try:
             nets.append(ipaddress.ip_network(p, strict=False))
         except ValueError:
             pass
+    if not nets:
+        return fresh, stale
+    try:
+        entries = json.loads(text)
+    except Exception:
+        return fresh, stale
+    if not isinstance(entries, list):
+        return fresh, stale
     for e in entries:
         if not isinstance(e, dict):
             continue
@@ -269,7 +287,7 @@ def parse_neigh_json(text, local_prefixes=None):
             continue
         if addr.version != 4:
             continue
-        if nets and not any(addr in n for n in nets):
+        if not any(addr in n for n in nets):
             continue
         states = e.get("state") or []
         if isinstance(states, str):
@@ -285,31 +303,80 @@ def parse_neigh_json(text, local_prefixes=None):
 
 
 def _local_prefixes():
-    """自ホストのインタフェースが持つ IPv4 プレフィックス一覧。"""
-    prefixes = []
+    """自ホストのインタフェースが持つ IPv4 プレフィックス一覧。
+
+    取得に成功すれば list（IPv4 アドレスが無ければ空 list、それは正常）。
+    失敗（コマンド実行不能・タイムアウト・非0終了・JSON 不正/構造不正）
+    なら None を返してログに残す。失敗を空 list に潰すと、呼び出し側が
+    「絞り込みなし」と解釈して同定候補が直接接続セグメント外へ広がる
+    ため、正常な空結果とは必ず区別する。
+    """
     try:
-        out = subprocess.run(
-            ["ip", "-j", "addr"], capture_output=True, text=True, timeout=30
-        ).stdout
-        for iface in json.loads(out):
-            for info in iface.get("addr_info", []):
-                if info.get("family") == "inet" and info.get("local"):
-                    prefixes.append("%s/%s" % (info["local"],
-                                               info.get("prefixlen", 32)))
-    except Exception:
-        pass
+        proc = subprocess.run(
+            ["ip", "-j", "addr"], capture_output=True, text=True, timeout=30)
+    except Exception as e:
+        log.warning("resolver: local prefix lookup failed (%s); "
+                    "neighbor candidates dropped", e)
+        return None
+    if proc.returncode != 0:
+        log.warning("resolver: `ip -j addr` exited %d (%s); "
+                    "neighbor candidates dropped",
+                    proc.returncode, (proc.stderr or "").strip()[:200])
+        return None
+    try:
+        ifaces = json.loads(proc.stdout)
+        if not isinstance(ifaces, list):
+            raise ValueError("top level is not a list")
+        prefixes = []
+        for iface in ifaces:
+            if not isinstance(iface, dict):
+                raise ValueError("interface entry is not an object")
+            addr_info = iface.get("addr_info") or []
+            if not isinstance(addr_info, list):
+                raise ValueError("addr_info is not a list")
+            for info in addr_info:
+                if not isinstance(info, dict):
+                    raise ValueError("addr_info entry is not an object")
+                if info.get("family") != "inet" or not info.get("local"):
+                    continue
+                # 不正な local/prefixlen を黙って落とすとセグメントが
+                # 欠けたまま絞り込むことになるので、取得失敗として扱う。
+                addr = ipaddress.ip_address(info["local"])
+                prefixlen = info.get("prefixlen", 32)
+                if addr.version != 4 or not isinstance(prefixlen, int) \
+                        or not 0 <= prefixlen <= 32:
+                    raise ValueError("bad inet addr_info: %r" % (info,))
+                prefixes.append("%s/%s" % (info["local"], prefixlen))
+    except Exception as e:
+        log.warning("resolver: `ip -j addr` output unusable (%s); "
+                    "neighbor candidates dropped", e)
+        return None
     return prefixes
 
 
 def neigh_tables():
-    """実機の neighbor テーブルを (fresh, stale) で返す。失敗時は空。"""
-    try:
-        out = subprocess.run(
-            ["ip", "-j", "neigh", "show"],
-            capture_output=True, text=True, timeout=30).stdout
-    except Exception:
+    """実機の neighbor テーブルを (fresh, stale) で返す。
+
+    neighbor 取得・ローカルプレフィックス取得のどちらが失敗しても
+    この情報源だけを落として空を返す（他の情報源は止めない）。
+    """
+    prefixes = _local_prefixes()
+    if prefixes is None:
         return {}, {}
-    return parse_neigh_json(out, _local_prefixes())
+    try:
+        proc = subprocess.run(
+            ["ip", "-j", "neigh", "show"],
+            capture_output=True, text=True, timeout=30)
+    except Exception as e:
+        log.warning("resolver: neighbor table lookup failed (%s); "
+                    "neighbor candidates dropped", e)
+        return {}, {}
+    if proc.returncode != 0:
+        log.warning("resolver: `ip -j neigh show` exited %d (%s); "
+                    "neighbor candidates dropped",
+                    proc.returncode, (proc.stderr or "").strip()[:200])
+        return {}, {}
+    return parse_neigh_json(proc.stdout, prefixes)
 
 
 def neigh_observations(observed_at, scope=""):
