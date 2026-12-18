@@ -243,6 +243,9 @@ Details and the staged procedure are in
 - `docs/flint-kick.md` — Wi-Fi kick deployment and acceptance guide:
   per-AP keys and pinned host keys, forced-command (R78) tests,
   dummy-MAC canary, enabling and retirement
+- `docs/review-history.md` — what the `R78`-style identifiers cited
+  in code, tests, and commit messages mean: the external-review
+  finding behind each number, the response, and its current status
 
 ## Quick start
 
