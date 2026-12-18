@@ -67,17 +67,23 @@
 # fails and check reports a configuration anomaly. The jshn
 # binary's exit code is checked as well as json_load's, because
 # json_load is `eval "$(jshn -r ...)"` and its exit code does not
-# reliably report a parse failure. del_client must likewise exit
-# 0 with parseable JSON, but the verdict always comes from
-# reading list_bans back: a failed del_client is a failure even
-# when the read-back happens to show the desired state.
+# reliably report a parse failure. del_client must exit 0; its
+# stdout may be empty (a successful RPC with no response data,
+# R105) or a parseable JSON object -- non-empty output that is
+# not a JSON object is rejected. Either way the verdict always
+# comes from reading list_bans back: a failed del_client is a
+# failure even when the read-back happens to show the desired
+# state. This relaxation applies to del_client only; list_bans
+# (CHECK) validation above is unchanged.
 #
-# Concurrency / deadlines (R81): every ubus call gets `-t 5`.
-# A per-AP lock (flock -w when flock exists, otherwise an mkdir
-# lock with stale-lock recovery) serializes agents, with a
-# bounded wait. The agent has its own 15 s deadline from start:
-# units not yet started after it report success:false (check
-# reports unknown).
+# Concurrency / deadlines (R81/R106): every ubus call gets
+# `-t 5`. A per-AP flock lock (flock -w, bounded wait)
+# serializes agents. flock is a hard dependency: if it is
+# missing, the lock file cannot be opened, or the wait times
+# out, the agent fails without any ubus operation -- there is
+# deliberately no fallback lock. The agent has its own 15 s
+# deadline from start: units not yet started after it report
+# success:false (check reports unknown).
 #
 # No environment variable overrides any production path; the
 # constants below are the whole configuration surface for paths
@@ -95,11 +101,9 @@ JSHN_SH="/usr/share/libubox/jshn.sh"
 JSHN_BIN="/usr/bin/jshn"
 FLOCK_BIN="flock"
 LOCK_FILE="/var/lock/flint-kick.lock"
-LOCK_DIR="/var/lock/flint-kick.lock.d"
 UBUS_TIMEOUT_SEC=5
 DEADLINE_SEC=15
 LOCK_WAIT_SEC=10
-LOCK_STALE_SEC=60
 MAX_OUTPUT_BYTES=65536
 MAX_UNITS=64
 MAX_INPUT_CHARS=4096
@@ -116,7 +120,7 @@ CONFIG_OK=0
 UNITS_KNOWN=0
 ALLOWED_UNITS=""
 JSHN_OK=0
-LOCK_MODE=""
+LOCK_ERROR=lock_unavailable
 LB_MACS=""
 NORM_MAC=""
 
@@ -312,79 +316,35 @@ load_jshn() {
 
 # --- locking --------------------------------------------------------
 
-cleanup_lock() {
-    if [ "$LOCK_MODE" = "mkdir" ]; then
-        local pid epoch
-        pid=""
-        epoch=""
-        if [ -r "$LOCK_DIR/started" ]; then
-            read -r pid epoch < "$LOCK_DIR/started" 2>/dev/null
-        fi
-        # Only remove a lock that is still ours; a stale-recovered
-        # lock now belongs to somebody else.
-        if [ "$pid" = "$$" ]; then
-            rm -rf "$LOCK_DIR" 2>/dev/null
-        fi
-    fi
-    LOCK_MODE=""
-}
-
+# flock is mandatory (R106): a missing flock, an unopenable
+# lock file, or a wait timeout all fail the whole command
+# before any ubus operation. There is no fallback lock; the
+# mkdir/stale-recovery lock this replaced could be recovered
+# out from under a live holder. LOCK_ERROR distinguishes
+# "cannot lock at all" from "lock held too long" in the
+# response. The lock is held on fd 9 until process exit.
 acquire_lock() {
     local lock_parent=${LOCK_FILE%/*}
-    [ -d "$lock_parent" ] || mkdir -p "$lock_parent" 2>/dev/null
-    if command -v "$FLOCK_BIN" >/dev/null 2>&1 &&
-       ( : >>"$LOCK_FILE" ) 2>/dev/null; then
-        exec 9>>"$LOCK_FILE"
-        if "$FLOCK_BIN" -w "$LOCK_WAIT_SEC" 9 2>/dev/null; then
-            LOCK_MODE=flock
-            return 0
-        fi
-        diag lock_timeout
+    LOCK_ERROR=lock_unavailable
+    if ! command -v "$FLOCK_BIN" >/dev/null 2>&1; then
+        diag lock_unavailable
         return 1
     fi
-    # mkdir lock with stale recovery. The holder records
-    # "<pid> <epoch>"; a lock older than LOCK_STALE_SEC (well
-    # past any agent's own deadline plus ubus timeouts) is moved
-    # aside atomically -- only one recoverer wins the mv -- and
-    # removed.
-    local waited=0 recoveries=0 pid epoch now
-    while :; do
-        if mkdir "$LOCK_DIR" 2>/dev/null; then
-            now=$(date +%s 2>/dev/null)
-            case $now in ''|*[!0-9]*) now=0 ;; esac
-            printf '%s %s\n' "$$" "$now" > "$LOCK_DIR/started" 2>/dev/null
-            LOCK_MODE=mkdir
-            return 0
-        fi
-        pid=""
-        epoch=""
-        if [ -r "$LOCK_DIR/started" ]; then
-            read -r pid epoch < "$LOCK_DIR/started" 2>/dev/null
-        fi
-        if ! is_digits "$epoch"; then
-            # Holder died before recording its start: fall back
-            # to the lock directory's mtime for staleness.
-            epoch=$(stat -c %Y "$LOCK_DIR" 2>/dev/null)
-        fi
-        now=$(date +%s 2>/dev/null)
-        case $now in ''|*[!0-9]*) now=0 ;; esac
-        if is_digits "$epoch" && [ "${#epoch}" -le 12 ] &&
-           [ "$now" -gt 0 ] &&
-           [ $((now - epoch)) -gt "$LOCK_STALE_SEC" ] &&
-           [ "$recoveries" -lt 3 ]; then
-            recoveries=$((recoveries + 1))
-            if mv "$LOCK_DIR" "$LOCK_DIR.stale.$$" 2>/dev/null; then
-                rm -rf "$LOCK_DIR.stale.$$" 2>/dev/null
-                continue
-            fi
-        fi
-        if [ "$waited" -ge "$LOCK_WAIT_SEC" ]; then
-            diag lock_timeout
-            return 1
-        fi
-        sleep 1
-        waited=$((waited + 1))
-    done
+    [ -d "$lock_parent" ] || mkdir -p "$lock_parent" 2>/dev/null
+    # Probe in a subshell first: a redirection failure on the
+    # special builtin `exec` would kill the shell outright
+    # instead of letting us report the failure.
+    if ! ( : >>"$LOCK_FILE" ) 2>/dev/null; then
+        diag lock_unavailable
+        return 1
+    fi
+    exec 9>>"$LOCK_FILE"
+    if "$FLOCK_BIN" -w "$LOCK_WAIT_SEC" 9 2>/dev/null; then
+        return 0
+    fi
+    LOCK_ERROR=lock_timeout
+    diag lock_timeout
+    return 1
 }
 
 # --- ubus / JSON ----------------------------------------------------
@@ -466,15 +426,19 @@ list_bans() {
     return 0
 }
 
-# del_client for BSS $1 with JSON payload $2: exit 0 and
-# parseable JSON object required; the caller still verifies by
-# reading list_bans back.
+# del_client for BSS $1 with JSON payload $2: exit 0 required.
+# Empty stdout is a valid success response (R105: the RPC may
+# return no data); non-empty stdout must be a parseable JSON
+# object, anything else is rejected. The caller still verifies
+# by reading list_bans back, so an empty response alone never
+# makes a unit succeed.
 del_client() {
     local out rc
     out=$("$UBUS_BIN" -t "$UBUS_TIMEOUT_SEC" call "hostapd.$1" \
         del_client "$2" 2>/dev/null)
     rc=$?
     [ "$rc" -eq 0 ] || return 1
+    [ -z "$out" ] && return 0
     valid_json_object "$out"
 }
 
@@ -599,7 +563,6 @@ invalid_input() {
 
 # --- input -----------------------------------------------------------
 
-trap cleanup_lock 0
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
@@ -752,7 +715,7 @@ if [ "$OP" = "check" ]; then
                 units_json=$entry
             fi
         done
-        emit_check unknown false "$units_json" lock_timeout
+        emit_check unknown false "$units_json" "$LOCK_ERROR"
         exit 4
     fi
     config_ok=1
@@ -817,7 +780,7 @@ fi
 if ! acquire_lock; then
     results_all_false "$REQ_UNITS"
     emit_ban_release failed "$OP" "\"$TARGET_MAC\"" \
-        "$RESULTS_JSON" lock_timeout
+        "$RESULTS_JSON" "$LOCK_ERROR"
     exit 1
 fi
 results_json=""

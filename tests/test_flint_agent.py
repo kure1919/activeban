@@ -11,6 +11,7 @@ path is touched and no environment override exists in the agent.
 Run: python3 tests/test_flint_agent.py
 """
 
+import fcntl
 import json
 import os
 import re
@@ -18,7 +19,6 @@ import shlex
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from pathlib import Path
 
@@ -288,7 +288,6 @@ class FlintAgentTest(unittest.TestCase):
             "JSHN_SH": str(jshn_sh),
             "JSHN_BIN": str(jshn_bin),
             "LOCK_FILE": str(self.dir / "flint-kick.lock"),
-            "LOCK_DIR": str(self.dir / "flint-kick.lock.d"),
         }
 
     def tearDown(self):
@@ -493,6 +492,73 @@ class FlintAgentTest(unittest.TestCase):
         rc, resp, _ = self.run_agent("ban %s 60 phy0-ap0" % MAC)
         self.assertEqual(rc, 1)
         self.assertEqual(resp["status"], "failed")
+
+    # R105: del_client success may carry empty stdout; the
+    # verdict still comes from the list_bans read-back.
+    def test_ban_del_empty_stdout_applied(self):
+        self.update_state(del_override={
+            "phy0-ap0": {"rc": 0, "apply": True, "stdout": ""}})
+        rc, resp, _ = self.run_agent("ban %s 60 phy0-ap0" % MAC)
+        self.assertEqual(rc, 0)
+        self.assertEqual(resp["status"], "ok")
+        self.assertEqual(resp["results"],
+                         [{"unit": "phy0-ap0", "success": True}])
+        self.assertEqual(self.read_state()["bans"]["phy0-ap0"], [MAC])
+        methods = [a[2] for a in (argv[2:] for argv in self.ubus_log())
+                   if len(a) >= 3]
+        self.assertEqual(methods, ["del_client", "list_bans"])
+
+    def test_ban_del_empty_stdout_not_applied(self):
+        self.update_state(del_override={
+            "phy0-ap0": {"rc": 0, "apply": False, "stdout": ""}})
+        rc, resp, _ = self.run_agent("ban %s 60 phy0-ap0" % MAC)
+        self.assertEqual(rc, 1)
+        self.assertEqual(resp["status"], "failed")
+        self.assertEqual(resp["results"][0]["success"], False)
+        self.assertEqual(self.read_state()["bans"]["phy0-ap0"], [])
+
+    def test_release_del_empty_stdout_applied(self):
+        self.write_state({"bans": {"phy0-ap0": [MAC], "phy0-ap1": []}})
+        self.update_state(del_override={
+            "phy0-ap0": {"rc": 0, "apply": True, "stdout": ""}})
+        rc, resp, _ = self.run_agent("release %s phy0-ap0" % MAC)
+        self.assertEqual(rc, 0)
+        self.assertEqual(resp["status"], "ok")
+        self.assertEqual(self.read_state()["bans"]["phy0-ap0"], [])
+
+    def test_release_del_empty_stdout_not_applied(self):
+        self.write_state({"bans": {"phy0-ap0": [MAC], "phy0-ap1": []}})
+        self.update_state(del_override={
+            "phy0-ap0": {"rc": 0, "apply": False, "stdout": ""}})
+        rc, resp, _ = self.run_agent("release %s phy0-ap0" % MAC)
+        self.assertEqual(rc, 1)
+        self.assertEqual(resp["status"], "failed")
+        self.assertEqual(resp["results"][0]["success"], False)
+        self.assertEqual(self.read_state()["bans"]["phy0-ap0"], [MAC])
+
+    def test_del_empty_stdout_nonzero_rc_still_fails(self):
+        # Empty stdout does not rescue a non-zero exit, for
+        # either operation, even when the physical state moved.
+        self.update_state(del_override={
+            "phy0-ap0": {"rc": 1, "apply": True, "stdout": ""}})
+        rc, resp, _ = self.run_agent("ban %s 60 phy0-ap0" % MAC)
+        self.assertEqual(rc, 1)
+        self.assertEqual(resp["results"][0]["success"], False)
+        self.assertEqual(self.read_state()["bans"]["phy0-ap0"], [MAC])
+        self.log_path.write_text("")
+        rc, resp, _ = self.run_agent("release %s phy0-ap0" % MAC)
+        self.assertEqual(rc, 1)
+        self.assertEqual(resp["results"][0]["success"], False)
+        self.assertEqual(self.read_state()["bans"]["phy0-ap0"], [])
+
+    def test_del_whitespace_stdout_rejected(self):
+        # Only exactly-empty stdout is the no-data success;
+        # whitespace is non-empty non-JSON and stays rejected.
+        self.update_state(del_override={
+            "phy0-ap0": {"rc": 0, "apply": True, "stdout": "  \n"}})
+        rc, resp, _ = self.run_agent("ban %s 60 phy0-ap0" % MAC)
+        self.assertEqual(rc, 1)
+        self.assertEqual(resp["results"][0]["success"], False)
 
     def test_ban_not_applied_readback_absent(self):
         self.update_state(del_override={
@@ -741,25 +807,67 @@ class FlintAgentTest(unittest.TestCase):
 
     # -- lock / deadline ----------------------------------------------
 
-    def test_mkdir_lock_held_and_stale_recovery(self):
-        no_flock = {"FLOCK_BIN": str(self.dir / "no-flock"),
-                    "LOCK_WAIT_SEC": 1}
-        lock_dir = Path(self.constants["LOCK_DIR"])
-        lock_dir.mkdir()
-        (lock_dir / "started").write_text(
-            "999999 %d\n" % int(time.time()))
-        rc, resp, _ = self.run_agent("check", extra_constants=no_flock)
+    # R106: flock is mandatory. Missing flock, an unopenable
+    # lock file, and a wait timeout all fail before any ubus
+    # operation; there is no fallback lock.
+    def test_flock_missing_no_ubus(self):
+        no_flock = {"FLOCK_BIN": str(self.dir / "no-flock")}
+        rc, resp, stderr = self.run_agent(
+            "ban %s 60 phy0-ap0 phy0-ap1" % MAC,
+            extra_constants=no_flock)
+        self.assertEqual(rc, 1)
+        self.assertEqual(resp["status"], "failed")
+        self.assertEqual(resp["error"], "lock_unavailable")
+        self.assertIn("lock_unavailable", stderr)
+        self.assertEqual([r["success"] for r in resp["results"]],
+                         [False, False])
+        self.assert_no_ubus()
+        self.assertEqual(self.read_state()["bans"],
+                         {"phy0-ap0": [], "phy0-ap1": []})
+        rc, resp, _ = self.run_agent("check",
+                                     extra_constants=no_flock)
         self.assertEqual(rc, 4)
         self.assertEqual(resp["status"], "unknown")
+        self.assertEqual(resp["error"], "lock_unavailable")
         self.assertTrue(all(not u["success"] for u in resp["units"]))
         self.assert_no_ubus()
-        # Stale lock is recovered.
-        (lock_dir / "started").write_text(
-            "999999 %d\n" % (int(time.time()) - 3600))
-        rc, resp, _ = self.run_agent("check", extra_constants=no_flock)
+
+    def test_lock_file_unopenable_no_ubus(self):
+        # A directory where the lock file should be cannot be
+        # opened for append.
+        lock_as_dir = self.dir / "lock-as-dir"
+        lock_as_dir.mkdir()
+        rc, resp, stderr = self.run_agent(
+            "ban %s 60 phy0-ap0" % MAC,
+            extra_constants={"LOCK_FILE": str(lock_as_dir)})
+        self.assertEqual(rc, 1)
+        self.assertEqual(resp["status"], "failed")
+        self.assertEqual(resp["error"], "lock_unavailable")
+        self.assertIn("lock_unavailable", stderr)
+        self.assert_no_ubus()
+        self.assertEqual(self.read_state()["bans"]["phy0-ap0"], [])
+
+    def test_flock_timeout_no_ubus(self):
+        lock_path = Path(self.constants["LOCK_FILE"])
+        with open(lock_path, "a+") as holder:
+            fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            rc, resp, stderr = self.run_agent(
+                "ban %s 60 phy0-ap0 phy0-ap1" % MAC,
+                extra_constants={"LOCK_WAIT_SEC": 1})
+            self.assertEqual(rc, 1)
+            self.assertEqual(resp["status"], "failed")
+            self.assertEqual(resp["error"], "lock_timeout")
+            self.assertIn("lock_timeout", stderr)
+            self.assertEqual([r["success"] for r in resp["results"]],
+                             [False, False])
+            self.assert_no_ubus()
+            self.assertEqual(self.read_state()["bans"],
+                             {"phy0-ap0": [], "phy0-ap1": []})
+        # Once the holder releases, the same command succeeds:
+        # the timeout left no stale lock behind.
+        rc, resp, _ = self.run_agent("ban %s 60 phy0-ap0" % MAC)
         self.assertEqual(rc, 0)
         self.assertEqual(resp["status"], "ok")
-        self.assertFalse(lock_dir.exists())
 
     def test_deadline_remaining_units_fail(self):
         self.update_state(sleep={"list_bans": 2})

@@ -35,9 +35,16 @@ assumptions:
 - `/usr/share/libubox/jshn.sh` exists on the AP, `json_load` failure
   is detectable, and its array-index semantics are what the agent
   expects (section 3).
-- `flock` and `timeout` applets exist on the AP (section 3).
-- The exact `del_client` response shape, and `list_bans` output for
-  every BSS (sections 3 and 7).
+- `flock` exists on the AP and `flock -w` actually waits and
+  times out (section 3.2). flock is a hard dependency of the
+  agent: without it the agent refuses every operation rather
+  than falling back to another lock.
+- The exact `del_client` success response — stdout (empty, or a
+  JSON object) and exit code — on every AP, and `list_bans`
+  output for every BSS (sections 3.3, 3.4 and 7). The agent
+  accepts exit 0 with empty stdout or a JSON object and then
+  verifies by reading `list_bans` back; whether real hardware
+  answers that way is a gate, not an assumption.
 - Agent/config/key survival across sysupgrade (section 9).
 - Reachability from the daemon host to each AP on TCP/22 over the
   management network (section 5).
@@ -69,7 +76,9 @@ daemon host                                   access point (per AP)
 - **Agent** `fw.d/flint-kick-agent.sh`, placed by hand on each AP.
   It runs as root, reachable only through an SSH forced command,
   and talks to hostapd over ubus (`del_client` to ban/release,
-  `list_bans` to observe). It requires `jshn.sh` to parse ubus JSON.
+  `list_bans` to observe). It requires `jshn.sh` to parse ubus JSON
+  and `flock` to serialize concurrent invocations; both are hard
+  dependencies with no fallback.
 - The executor reaches each AP over SSH with a **dedicated per-AP
   key** and a **per-AP pinned `known_hosts` file**. There is no
   shared key and no trust-on-first-use: a host-key mismatch fails
@@ -194,20 +203,40 @@ once). If indices are 0-based where the agent expects 1-based (or
 vice versa), fix the agent first — an off-by-one here means
 `check` silently misses a banned MAC or reports a phantom one.
 
-### 3.2 flock and timeout applets
+### 3.2 flock (mandatory) and timeout applets
+
+`flock` is a hard dependency of the agent. There is no fallback
+lock: if `flock` is missing, the lock file cannot be opened, or
+the bounded wait (`flock -w`) times out, the agent fails the
+whole command (`lock_unavailable` / `lock_timeout`) without any
+ubus operation. An AP without a working `flock` cannot run
+flint-kick — install the applet/package that provides it, or
+stop deployment for that AP. Do not reintroduce a home-grown
+lock to work around its absence.
 
 ```sh
-command -v flock timeout
-flock -n /tmp/flint-kick-gate.lock true && echo "flock ok"
-timeout 2 sleep 0 && echo "timeout ok"
+command -v flock
+flock -w 2 /tmp/flint-kick-gate.lock true && echo "flock ok"
+
+# Contention: a held lock must make flock -w wait, then fail.
+flock /tmp/flint-kick-gate.lock sleep 3 &
+sleep 1
+if flock -w 1 /tmp/flint-kick-gate.lock true; then
+  echo "flock: CONTENTION NOT DETECTED -- stop"
+else
+  echo "flock: wait/timeout works (rc=$?)"
+fi
+wait
 ```
 
-`flock` is preferred; if it is missing the agent falls back to a
-`mkdir` lock with stale-lock recovery, so record which path each
-AP will take. The `timeout` applet is not used (ubus calls carry
-their own `-t 5`); its absence is not a blocker. What must not
-happen is unbounded waiting: if `flock` exists but `flock -w`
-misbehaves, stop and fix the agent first.
+Pass criteria: `flock` exists, the uncontended call succeeds,
+and the contended call waits about a second and then exits
+non-zero. If `flock -w` returns success under contention, or
+waits unboundedly, stop and fix the agent first — concurrent
+agents must never drive ubus at the same time.
+
+The `timeout` applet is not used (ubus calls carry their own
+`-t 5`); its absence is not a blocker.
 
 ### 3.3 BSS inventory and unit selection
 
@@ -253,6 +282,43 @@ Also confirm the daemon host can reach the AP at all before key
 work: from the daemon host, TCP/22 to the AP's management address
 must connect (section 5 covers the firewall side). Reachability
 from the daemon host is unverified until this is run.
+
+### 3.4 del_client success response (stdout and rc)
+
+**Real-hardware gate, on every AP.** The agent's contract for
+`del_client` is: exit code 0, and stdout either empty (a
+successful RPC returning no data) or a JSON object; the unit
+verdict then comes from reading `list_bans` back. A non-zero
+exit, or non-empty stdout that is not a JSON object, fails the
+unit even if the physical ban moved. Whether the AP's hostapd
+actually answers success that way must be observed, not assumed
+— earlier bench work verified physical TTL behaviour, not the
+agent's response parsing.
+
+With a locally administered dummy MAC that belongs to no real
+device (e.g. `02:00:00:00:00:01`), on one BSS per AP, record
+stdout exactly (empty vs. `{}` vs. anything else) and the exit
+code for both ban and release:
+
+```sh
+ubus -t 5 call hostapd.phy0-ap0 del_client \
+  '{"addr":"02:00:00:00:00:01","reason":5,"deauth":true,"ban_time":60000}'
+echo "ban rc=$?"
+ubus call hostapd.phy0-ap0 list_bans
+ubus -t 5 call hostapd.phy0-ap0 del_client \
+  '{"addr":"02:00:00:00:00:01","reason":5,"deauth":false,"ban_time":0}'
+echo "release rc=$?"
+ubus call hostapd.phy0-ap0 list_bans
+```
+
+Pass criteria: both calls exit 0; stdout is empty or a JSON
+object; `list_bans` shows the dummy present after the ban and
+absent after the release. If success comes back as anything
+else (plain text, a JSON array, a non-zero rc), stop: fix the
+agent's `del_client` handling to the observed contract before
+enabling, and do not relax `list_bans`/`check` validation to
+match — observation strictness is what the read-back verdict
+stands on.
 
 ## 4. Keys, known_hosts, and AP-side installation
 
@@ -438,7 +504,9 @@ sacrificial test terminal for the association checks.
    ```
 
    The dummy appears on that unit and no other. This also records
-   the real `del_client` response behaviour end to end.
+   the real `del_client` response behaviour end to end (the
+   section 3.4 gate: success stdout and rc on every AP, empty
+   stdout accepted, verdict from the `list_bans` read-back).
 3. **All-unit ban and release.** Ban on all units, confirm via
    `check`, then release on all units and confirm the dummy is gone
    everywhere. Release of an already-absent target succeeds
