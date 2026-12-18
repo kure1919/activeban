@@ -1,30 +1,31 @@
 #!/usr/bin/env python3
 """everytrust_resolver — vendored copy of drift2alert's resolver.py.
 
-Provenance: copied verbatim (below this header) from
-kure1919/drift2alert resolver.py at commit 8e5f7c9
-("router neighbor history retention (R45)", 2026-12-09).
+Provenance: the body below this header is byte-identical to
+``resolver.py`` in kure1919/drift2alert.  Only this header differs.
+(No commit hash is pinned here: the copies are kept identical by the
+sync tooling below, not by a recorded snapshot.)
 
 Why vendored: activeban and drift2alert are separate repositories and
-must run independently (detector host vs daemon host), but IP->MAC identification
-must not diverge between detection and enforcement (implementation
-review R02). The long-term plan is to extract this into a shared
-everytrust-resolver repository pinned by full commit hash from both
-projects; until then this copy is the shared code.
+must run independently (detector host vs daemon host), but IP->MAC
+identification must not diverge between detection and enforcement
+(implementation review R02).  Neither product imports the other at
+runtime.
 
-Sync method: when drift2alert's resolver.py changes, re-copy it here,
-update the provenance commit above, and run both test suites
-(drift2alert tests/ and activeban tests/). Do not edit the vendored
-body locally; fixes belong upstream in drift2alert first, then sync.
+Sync method: edit the body in either repository, then run
+``tools/sync_resolver.py`` from the drift2alert checkout (default
+direction drift2alert -> activeban; ``--reverse`` for the other way,
+``--check`` to verify without writing), and run both test suites.
+``tests/test_resolver_sync.py`` in each repository fails if the bodies
+diverge while the sibling checkout is present.  Do not hand-edit one
+body without syncing the other.
 
-2026-12-17: local-prefix lookup failure handling synced with
-drift2alert commit 006182c (identical change applied to both copies).
-Note the bodies have otherwise diverged since the copy above:
-router-neighbor history (R45) exists only here, Resolver.resolve_current
-(R73) only upstream, and the provenance commit predates drift2alert's
-history rewrite, so it no longer resolves there.
+2026-12-18: bodies re-unified.  ``Resolver.resolve_current`` (R73,
+current-identification lookup for unresolved-bucket cleanup) is part
+of the shared body; the unused router-neighbor history helpers (R45,
+never wired to a caller) were removed from both copies.
 
-Note: MAC addresses in this module are lowercase. Callers that use
+Note: MAC addresses in this module are lowercase.  Callers that use
 uppercase MACs (activeban) must normalize at the boundary.
 """
 
@@ -51,7 +52,7 @@ _MAC_RE = re.compile(r"^[0-9a-f]{2}(:[0-9a-f]{2}){5}$")
 # パケットで確認した結果ではなく、古い対応が残り得る。新しい同定手段は
 # 既存手段で解決できない端末を補完するためにあり、既存の正しい同定を
 # 上書きしない（R29）ため、DHCP リースより後ろに置く。
-# router_neighbor はルーター（ゲートウェイ）の ARP/NDP テーブル由来。L3 越し
+# router_neighbor はルーター（gateway）の ARP/NDP テーブル由来。L3 越し
 # （VLAN 分割後）の IPv6 動的アドレス（SLAAC / プライバシーアドレス）は
 # DHCP リースにも FTL（同一セグメント限定）にも載らないため、これが
 # 唯一の同定源になる（R38）。実トラフィックで確認された対応なので
@@ -59,15 +60,8 @@ _MAC_RE = re.compile(r"^[0-9a-f]{2}(:[0-9a-f]{2}){5}$")
 # 端末との通信確認時刻ではない（R41）。STALE は新鮮扱いせず、
 # ローカル neighbor の STALE と同じ最下位に置く。
 PRIORITY = {"neighbor": 0, "router_neighbor": 1, "dhcp_lease": 2,
-            "ftl_client": 3, "router_neighbor_history": 3.5,
-            "static": 4,
+            "ftl_client": 3, "static": 4,
             "neighbor_stale": 5, "router_neighbor_stale": 5}
-
-# router neighbor 履歴の保持期間（R45）。プライバシーアドレスは回転し、
-# NDP エントリは FAILED 化して MAC が引けなくなる。最新テーブルだけでは
-# クエリ集計時点で帰属できないため、観測した対応をこの期間だけ保持し、
-# イベント時刻が観測の前後窓内にある場合に帰属させる。
-ROUTER_NEIGH_HISTORY_SECONDS = 48 * 3600
 
 # FTL 由来の対応が「ルーター越し」の集約である兆候: 同一 MAC が異常に
 # 多くの IP に紐付く。VLAN 分割後はルーテッド越しの全クライアントが
@@ -517,58 +511,6 @@ def router_neigh_observations(text, fetched_at, now, interface_map,
     return obs
 
 
-def router_neigh_history_observations(history, now, scope="",
-                                      retention_seconds=
-                                      ROUTER_NEIGH_HISTORY_SECONDS):
-    """保持済み router neighbor 対応 {ip: {mac, last_seen}} を観測列にする。
-
-    有効期限は last_seen + retention。期限を過ぎた対応は候補にしない
-    （lease_expires_at フィールドを有効期限として使う）。
-    """
-    out = []
-    for ip, rec in sorted((history or {}).items()):
-        try:
-            last_seen = int(rec["last_seen"])
-            mac = str(rec["mac"]).lower()
-        except (KeyError, TypeError, ValueError):
-            continue
-        if last_seen <= 0 or last_seen > now + 300:
-            continue
-        if now - last_seen > retention_seconds:
-            continue
-        out.append(AddressBindingObservation(
-            scope, ip, mac, "router_neighbor_history", last_seen,
-            last_seen + retention_seconds, "router-neigh-history"))
-    return out
-
-
-def merge_router_neigh_history(history, observations, now,
-                               retention_seconds=
-                               ROUTER_NEIGH_HISTORY_SECONDS):
-    """現在の router neighbor 観測を履歴へ取り込み、期限切れを落とす。
-
-    戻り値は新しい履歴 dict（入力は変更しない）。同じ IP に新しい MAC が
-    観測されたら上書きする（再割当ての追随）。
-    """
-    out = {}
-    for ip, rec in (history or {}).items():
-        try:
-            last_seen = int(rec["last_seen"])
-        except (KeyError, TypeError, ValueError):
-            continue
-        if now - last_seen <= retention_seconds:
-            out[normalize_ip(ip)] = {"mac": str(rec["mac"]).lower(),
-                                     "last_seen": last_seen}
-    for o in observations:
-        if o.source not in ("router_neighbor", "router_neighbor_stale"):
-            continue
-        cur = out.get(o.ip_address)
-        if cur is None or o.observed_at >= cur["last_seen"]:
-            out[o.ip_address] = {"mac": o.mac_address,
-                                 "last_seen": o.observed_at}
-    return out
-
-
 def ftl_observations(client_info, now, scope="",
                      direct_networks=None, next_hop_macs=None):
     """FTL の client_info（{ip: {name, mac, last_seen}}）を観測の列にする。
@@ -830,8 +772,7 @@ class Resolver:
             # 超えて古いイベントには使わない（R13）。過去の出来事は
             # その時刻のスナップショットが決める。
             if o.source in ("neighbor", "neighbor_stale", "ftl_client",
-                            "router_neighbor", "router_neighbor_stale",
-                            "router_neighbor_history") \
+                            "router_neighbor", "router_neighbor_stale") \
                     and o.observed_at - ts > self.neighbor_window_seconds:
                 continue
             out.append(o)
@@ -867,6 +808,31 @@ class Resolver:
                     "rejected": {"source": o.source, "mac": o.mac_address},
                 })
         return top.mac_address
+
+    def resolve_current(self, ip, ts):
+        """現在時刻 ts で有効な同定情報だけで MAC を返す（R73）。
+
+        未解決バケットの終了判定専用。過去観測の帰属判定には使わない
+        （そちらはイベント時刻の resolve()）。STALE 由来の候補は
+        掃除根拠にしない。リースはスナップショット鮮度・リース満了を
+        _candidates()/observations_at() が既に判定している。neighbor /
+        router_neighbor / ftl_client は観測時刻が古すぎる・未来すぎる
+        候補を現在情報として扱わない。"""
+        ip = normalize_ip(ip)
+        cands = []
+        for o in self._candidates(ip, ts):
+            if o.source in ("neighbor_stale", "router_neighbor_stale"):
+                continue
+            if o.source in ("neighbor", "router_neighbor", "ftl_client"):
+                if o.observed_at > ts + 300:
+                    continue
+                if ts - o.observed_at > self.neighbor_window_seconds:
+                    continue
+            cands.append(o)
+        if not cands:
+            return None
+        cands.sort(key=lambda o: PRIORITY.get(o.source, 99))
+        return cands[0].mac_address
 
     def resolve_many(self, ip_ts):
         """{ip: イベント時刻} を {ip: mac}（解決できた分だけ）に変換する。"""

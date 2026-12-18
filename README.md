@@ -218,6 +218,10 @@ Details and the staged procedure are in
 ## Layout
 
 - `activeban.py` — daemon + CLI + LLM verification loop (single file, stdlib only)
+- `everytrust_resolver.py` — vendored copy of drift2alert's
+  `resolver.py` body (byte-identical below the header; sync via
+  drift2alert's `tools/sync_resolver.py`, guarded by
+  `tests/test_resolver_sync.py`)
 - `deploy.sh` — idempotent installer (users, files, systemd units, executors, collector; never touches state, never edits policy on its own)
 - `fw.d/` — executor commands speaking the Unit interface
   (`activeban-pihole`, `activeban-ip`, `activeban-flint`), the
