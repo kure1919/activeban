@@ -16,8 +16,11 @@ import json
 import os
 import re
 import shlex
+import shutil
 import subprocess
 import sys
+import threading
+import time
 import tempfile
 import unittest
 from pathlib import Path
@@ -868,6 +871,53 @@ class FlintAgentTest(unittest.TestCase):
         rc, resp, _ = self.run_agent("ban %s 60 phy0-ap0" % MAC)
         self.assertEqual(rc, 0)
         self.assertEqual(resp["status"], "ok")
+
+    def test_busybox_flock_without_w_option(self):
+        # Real APs run BusyBox flock: no -w, only -n. A wrapper
+        # that rejects -w like BusyBox and delegates -n to the
+        # real flock must still let the agent lock and act.
+        real_flock = shutil.which("flock")
+        if real_flock is None:
+            self.skipTest("no flock on test host")
+        log = self.dir / "flock-args.log"
+        wrapper = self.dir / "busybox-flock"
+        wrapper.write_text(
+            "#!/bin/sh\n"
+            "printf '%%s\\n' \"$*\" >> %s\n"
+            "case \" $* \" in *' -w '*) exit 1 ;; esac\n"
+            "exec %s \"$@\"\n"
+            % (shlex.quote(str(log)), shlex.quote(real_flock)))
+        wrapper.chmod(0o755)
+        rc, resp, _ = self.run_agent(
+            "ban %s 60 phy0-ap0" % MAC,
+            extra_constants={"FLOCK_BIN": str(wrapper)})
+        self.assertEqual(rc, 0)
+        self.assertEqual(resp["status"], "ok")
+        args = log.read_text().splitlines()
+        self.assertTrue(args)
+        self.assertTrue(all(a == "-n 9" for a in args), args)
+
+    def test_flock_retry_acquires_after_holder_releases(self):
+        # Bounded wait is the agent's own -n retry loop: a lock
+        # released inside LOCK_WAIT_SEC is acquired, not a
+        # lock_timeout.
+        lock_path = Path(self.constants["LOCK_FILE"])
+        holder = open(lock_path, "a+")
+        fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        timer = threading.Timer(1.2, holder.close)
+        timer.start()
+        try:
+            start = time.monotonic()
+            rc, resp, _ = self.run_agent(
+                "ban %s 60 phy0-ap0" % MAC,
+                extra_constants={"LOCK_WAIT_SEC": 5})
+            elapsed = time.monotonic() - start
+        finally:
+            timer.cancel()
+            holder.close()
+        self.assertEqual(rc, 0)
+        self.assertEqual(resp["status"], "ok")
+        self.assertGreaterEqual(elapsed, 1.0)
 
     def test_deadline_remaining_units_fail(self):
         self.update_state(sleep={"list_bans": 2})

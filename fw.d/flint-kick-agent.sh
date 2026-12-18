@@ -77,11 +77,14 @@
 # (CHECK) validation above is unchanged.
 #
 # Concurrency / deadlines (R81/R106): every ubus call gets
-# `-t 5`. A per-AP flock lock (flock -w, bounded wait)
-# serializes agents. flock is a hard dependency: if it is
-# missing, the lock file cannot be opened, or the wait times
-# out, the agent fails without any ubus operation -- there is
-# deliberately no fallback lock. The agent has its own 15 s
+# `-t 5`. A per-AP flock lock serializes agents. The BusyBox
+# flock on the APs has no -w (bounded wait) option, only -n
+# (fail rather than wait), so the agent retries `flock -n`
+# once a second for up to LOCK_WAIT_SEC. flock is a hard
+# dependency: if it is missing, the lock file cannot be
+# opened, or the bounded retry times out, the agent fails
+# without any ubus operation -- there is deliberately no
+# fallback lock. The agent has its own 15 s
 # deadline from start: units not yet started after it report
 # success:false (check reports unknown).
 #
@@ -324,7 +327,7 @@ load_jshn() {
 # "cannot lock at all" from "lock held too long" in the
 # response. The lock is held on fd 9 until process exit.
 acquire_lock() {
-    local lock_parent=${LOCK_FILE%/*}
+    local lock_parent=${LOCK_FILE%/*} waited=0
     LOCK_ERROR=lock_unavailable
     if ! command -v "$FLOCK_BIN" >/dev/null 2>&1; then
         diag lock_unavailable
@@ -339,9 +342,16 @@ acquire_lock() {
         return 1
     fi
     exec 9>>"$LOCK_FILE"
-    if "$FLOCK_BIN" -w "$LOCK_WAIT_SEC" 9 2>/dev/null; then
-        return 0
-    fi
+    # BusyBox flock has no -w; retry the non-blocking form
+    # once a second. LOCK_WAIT_SEC bounds the total wait.
+    while :; do
+        if "$FLOCK_BIN" -n 9 2>/dev/null; then
+            return 0
+        fi
+        [ "$waited" -lt "$LOCK_WAIT_SEC" ] || break
+        sleep 1
+        waited=$((waited + 1))
+    done
     LOCK_ERROR=lock_timeout
     diag lock_timeout
     return 1

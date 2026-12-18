@@ -168,7 +168,7 @@ the drift2alert copy of this page has the detector side.
 | R103 | NIGHT evidence completeness flags hid missing-domain queries, and the prompt described any total mismatch as a lower bound. | `unnamed_queries` is explicit; completeness requires it to be zero; excess total is inconsistency, not a lower bound; prompt updated. Fixed on the drift2alert side. |
 | R104 | Pi-hole executor test crashed on direct run: `importlib.util` used without import. | Explicit import added. Fixed. |
 | R105 | flint-kick agent required non-empty JSON stdout from `del_client`; a successful RPC returning no data would be reported as failure and never read back, breaking applied-record/refresh/release. | Exit 0 with empty stdout is accepted and the verdict comes from the `list_bans` read-back; non-zero exit and non-JSON output still fail; CHECK validation unchanged. Fixed in code; **gate**: record the real `del_client` stdout/rc on every AP before enabling (`docs/flint-kick.md` §3.4). |
-| R106 | The agent's mkdir-based lock had a stale-recovery race, and flock failure fell back to it, so two agents could drive ubus concurrently. | `flock` is a hard dependency; mkdir/stale-recovery lock removed; missing/unopenable/timed-out lock fails without any ubus operation. Fixed; **gate**: confirm `flock -w` wait/timeout behaviour on every AP (§3.2). |
+| R106 | The agent's mkdir-based lock had a stale-recovery race, and flock failure fell back to it, so two agents could drive ubus concurrently. | `flock` is a hard dependency; mkdir/stale-recovery lock removed; missing/unopenable/timed-out lock fails without any ubus operation. Fixed; **gate**: confirm BusyBox `flock -n` contention behaviour on every AP (§3.2; no `-w`, agent retries `-n`). |
 
 ## Numbers with no entry above
 

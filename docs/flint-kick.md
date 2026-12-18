@@ -35,8 +35,10 @@ assumptions:
 - `/usr/share/libubox/jshn.sh` exists on the AP, `json_load` failure
   is detectable, and its array-index semantics are what the agent
   expects (section 3).
-- `flock` exists on the AP and `flock -w` actually waits and
-  times out (section 3.2). flock is a hard dependency of the
+- `flock` exists on the AP and `flock -n` fails rather than
+  waits under contention (section 3.2; the BusyBox flock on
+  the reference APs has no `-w` option, so the agent retries
+  `-n` once a second). flock is a hard dependency of the
   agent: without it the agent refuses every operation rather
   than falling back to another lock.
 - The exact `del_client` success response — stdout (empty, or a
@@ -207,7 +209,7 @@ vice versa), fix the agent first — an off-by-one here means
 
 `flock` is a hard dependency of the agent. There is no fallback
 lock: if `flock` is missing, the lock file cannot be opened, or
-the bounded wait (`flock -w`) times out, the agent fails the
+the bounded wait times out, the agent fails the
 whole command (`lock_unavailable` / `lock_timeout`) without any
 ubus operation. An AP without a working `flock` cannot run
 flint-kick — install the applet/package that provides it, or
@@ -216,23 +218,27 @@ lock to work around its absence.
 
 ```sh
 command -v flock
-flock -w 2 /tmp/flint-kick-gate.lock true && echo "flock ok"
+# BusyBox flock has no -w (bounded wait); -n (fail rather than
+# wait) is the form the agent retries once a second.
+flock -n /tmp/flint-kick-gate.lock true && echo "flock ok"
 
-# Contention: a held lock must make flock -w wait, then fail.
+# Contention: a held lock must make flock -n fail at once.
 flock /tmp/flint-kick-gate.lock sleep 3 &
 sleep 1
-if flock -w 1 /tmp/flint-kick-gate.lock true; then
+if flock -n /tmp/flint-kick-gate.lock true; then
   echo "flock: CONTENTION NOT DETECTED -- stop"
 else
-  echo "flock: wait/timeout works (rc=$?)"
+  echo "flock: contention detected (rc=$?)"
 fi
 wait
 ```
 
 Pass criteria: `flock` exists, the uncontended call succeeds,
-and the contended call waits about a second and then exits
-non-zero. If `flock -w` returns success under contention, or
-waits unboundedly, stop and fix the agent first — concurrent
+and the contended `flock -n` call exits non-zero without
+waiting. The agent supplies the bounded wait itself by
+retrying `-n` once a second for up to its lock-wait budget,
+then fails with `lock_timeout`. If `flock -n` returns success
+under contention, stop and fix the agent first — concurrent
 agents must never drive ubus at the same time.
 
 The `timeout` applet is not used (ubus calls carry their own
