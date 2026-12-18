@@ -905,12 +905,12 @@ class Collector:
         except OSError:
             return None, 0
 
-    def _source_valid(self, text, mtime):
+    def _source_valid(self, text, mtime, ts):
         """情報源単位の鮮度判定（R01/R03）。未来 mtime は数分の
         時刻ずれだけ吸収し、それ以上は無効（鮮度延長にしない）。"""
         return text is not None and mtime > 0 \
-            and now() - mtime <= self.freshness \
-            and mtime <= now() + 300
+            and ts - mtime <= self.freshness \
+            and mtime <= ts + 300
 
     def snapshot(self):
         """{fresh, stale, mac_ips, mac_ips_all, fetched_at, configured,
@@ -920,7 +920,12 @@ class Collector:
         （大文字）。stale: STALE 観測のみの ip->MAC（保護集合用）。
         mac_ips: 逆引き（正引き勝者のみ、STALE は新規対象にしない）。
         mac_ips_all: mac_ips + stale（保護集合用に保守的）。
+
+        情報源の鮮度・リース満了・現在同定は、すべて snapshot 開始
+        時点の単一時刻 ts で判定する。処理中に境界を跨いでも、受理
+        した観測が同定段階だけ落ちる（あるいはその逆）ことはない。
         """
+        ts = now()
         observations = []
         sources = {}
         fetched = []
@@ -960,7 +965,7 @@ class Collector:
                              for _dst, dev, _mac, _st in entries):
                     content_ok = False
                     reason = "configured interface not present"
-            valid = self._source_valid(text, mtime) and content_ok
+            valid = self._source_valid(text, mtime, ts) and content_ok
             sources["neigh"] = {"valid": valid, "mtime": mtime,
                                 "interfaces_configured":
                                 bool(self.interfaces),
@@ -968,19 +973,19 @@ class Collector:
                                 "content_reason": reason}
             if valid:
                 fetched.append(mtime)
-                # _source_valid は now-mtime <= freshness まで有効。
+                # _source_valid は ts-mtime <= freshness まで有効。
                 deadlines.append(mtime + self.freshness + 1)
                 observations += resolver.router_neigh_observations(
-                    text, mtime, now(), self.interfaces,
+                    text, mtime, ts, self.interfaces,
                     freshness_seconds=self.freshness)
             else:
                 required_ok = False
-                if text is not None and mtime > now() + 300:
+                if text is not None and mtime > ts + 300:
                     # 未来 mtime は時刻が追いつけば有効になり得る。
                     deadlines.append(mtime - 300)
         if self.cfg.get("lease_path"):
             text, mtime = self._read(self.cfg["lease_path"])
-            valid = self._source_valid(text, mtime)
+            valid = self._source_valid(text, mtime, ts)
             bad_lines = 0
             if valid:
                 obs, bad_lines = resolver.parse_dnsmasq_leases(
@@ -996,7 +1001,7 @@ class Collector:
                 deadlines.append(mtime + self.freshness + 1)
                 kept = [o for o in obs
                         if o.lease_expires_at is None
-                        or o.lease_expires_at > now()]
+                        or o.lease_expires_at > ts]
                 # lease 期限もキャッシュ期限にする: mtime が新鮮でも
                 # 期限を過ぎたリースは新規同定に使わない（R35）。
                 # 情報源自体の完全性は mtime 鮮度で別に判定する。
@@ -1005,10 +1010,20 @@ class Collector:
                 observations += kept
             else:
                 required_ok = False
-                if text is not None and mtime > now() + 300:
+                if text is not None and mtime > ts + 300:
                     deadlines.append(mtime - 300)
-        res = resolver.Resolver(observations=observations,
-                                static_map=self.static_map)
+        # 現在同定は共通 resolver の resolve_current() に集約する
+        # （STALE・古い／未来すぎる neighbor 観測を現在帰属にしない）。
+        # ただし neighbor の年齢窓は collector の鮮度契約より狭く
+        # しない: freshness_seconds を 25 時間より長く設定した配備で、
+        # 情報源としては有効（protection_ready）なのに現在同定だけ
+        # 落ちる、という旧 resolve() との差を作らないため。受理済み
+        # 観測の年齢は高々 freshness なので、この窓では年齢判定は
+        # 受理判定と等価になる。
+        res = resolver.Resolver(
+            observations=observations, static_map=self.static_map,
+            neighbor_window_seconds=max(
+                resolver.NEIGHBOR_WINDOW_SECONDS, self.freshness))
         fresh, stale = {}, {}
         fresh_ips = set()
         for o in observations:
@@ -1019,7 +1034,12 @@ class Collector:
         fresh_ips |= set(self.static_map)
         mac_ips = {}
         for ip in sorted(fresh_ips):
-            mac = res.resolve(ip, now())
+            # 旧 resolve() との差は1類型だけ: fresh 候補が全て無効
+            # （全ゼロ／ブロードキャスト MAC のリース・静的等）で
+            # STALE だけが残る場合、旧版は STALE を fresh へ昇格
+            # させていた。resolve_current() は昇格させず、STALE は
+            # 下の保護集合側に残る（履歴を現在帰属と混同しない）。
+            mac = res.resolve_current(ip, ts)
             if mac:
                 mac = mac.upper()
                 fresh[ip] = mac
