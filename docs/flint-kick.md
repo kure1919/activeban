@@ -131,7 +131,11 @@ The agent refuses BSSes outside it, whatever the executor asks. For
 each AP, the BSSes in its `UNITS` must match exactly the BSSes named
 for that AP in the executor's `FLINT_UNITS`; a mismatch is a
 configuration error to fix before enabling, not something to paper
-over (section 3 decides both lists).
+over (section 3 decides both lists). BSSes that exist on the AP but
+are in neither list are deliberately excluded SSIDs (e.g.
+management): that is normal, and the agent neither observes nor
+operates on them. An allowed BSS that is missing from the AP's
+`ubus list` is a configuration error.
 
 ## 2. Ground rules
 

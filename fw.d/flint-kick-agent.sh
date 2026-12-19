@@ -48,10 +48,13 @@
 # config_ok is false; ban/release refuse to act at all while the
 # configuration is anomalous, because the allowed set is the
 # authorization boundary. On check the agent also compares the
-# hostapd.* objects from `ubus list` against the allowed set: an
-# unregistered BSS appearing, an allowed BSS missing, or the
-# enumeration failing all make config_ok false while known-unit
-# observations are kept (R83). ban/release do not run that
+# hostapd.* objects from `ubus list` against the allowed set:
+# every allowed BSS must be registered on ubus, and the
+# enumeration failing makes config_ok false while known-unit
+# observations are kept (R83). BSSes registered on ubus but
+# outside the allowed set are normal -- that is how a management
+# or sensor SSID is deliberately excluded from kicking -- and
+# are neither observed nor operated on. ban/release do not run that
 # comparison and never let a configuration anomaly falsify a
 # named unit's result.
 #
@@ -452,10 +455,12 @@ del_client() {
     valid_json_object "$out"
 }
 
-# R83: the hostapd.* objects registered on ubus must be exactly
-# the allowed set.
-ubus_list_matches() {
-    local out rc rest line suffix found count unit
+# R83: every allowed BSS must be registered as a hostapd.*
+# object on ubus. Extra registered BSSes outside the allowed
+# set are deliberately excluded SSIDs (e.g. management), not an
+# anomaly; they are simply not observed or operated on.
+ubus_list_covers_allowed() {
+    local out rc rest line suffix found unit
     out=$("$UBUS_BIN" -t "$UBUS_TIMEOUT_SEC" list 2>/dev/null)
     rc=$?
     [ "$rc" -eq 0 ] || return 1
@@ -490,11 +495,6 @@ ubus_list_matches() {
                 fi
                 ;;
         esac
-    done
-    count=0
-    for unit in $found; do
-        count=$((count + 1))
-        contains_word "$ALLOWED_UNITS" "$unit" || return 1
     done
     for unit in $ALLOWED_UNITS; do
         contains_word "$found" "$unit" || return 1
@@ -737,7 +737,7 @@ if [ "$OP" = "check" ]; then
         diag deadline_exceeded
     elif [ "$JSHN_OK" -eq 0 ]; then
         error_code=config_error
-    elif ! ubus_list_matches; then
+    elif ! ubus_list_covers_allowed; then
         config_ok=0
         error_code=config_error
         diag config_error

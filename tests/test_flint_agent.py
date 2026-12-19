@@ -626,8 +626,8 @@ class FlintAgentTest(unittest.TestCase):
                          [False, True])
 
     def test_ban_does_not_enumerate_ubus_list(self):
-        # Even with an unregistered BSS on ubus, ban must not let
-        # the configuration anomaly falsify the named unit (R83).
+        # Even with an excluded BSS on ubus, ban must not let
+        # the enumeration falsify the named unit (R83).
         self.update_state(objects=["hostapd.phy0-ap0", "hostapd.phy0-ap1",
                                    "hostapd.phy1-ap0"])
         rc, resp, _ = self.run_agent("ban %s 60 phy0-ap0" % MAC)
@@ -761,18 +761,30 @@ class FlintAgentTest(unittest.TestCase):
         self.assertIs(resp["config_ok"], False)
         self.assertEqual(resp["units"], [])
 
-    def test_unregistered_bss_config_not_ok_observation_kept(self):
+    def test_excluded_bss_on_ubus_is_normal_not_observed(self):
+        # A BSS registered on ubus but outside UNITS is a
+        # deliberately excluded SSID (e.g. management): check is
+        # ok, reports only the allowed units, and the excluded
+        # BSS is still not operable.
         self.write_state({"bans": {"phy0-ap0": [MAC], "phy0-ap1": []},
                           "objects": ["system", "hostapd.phy0-ap0",
                                       "hostapd.phy0-ap1",
                                       "hostapd.phy1-ap0"]})
         rc, resp, _ = self.run_agent("check")
-        self.assertEqual(rc, 4)
-        self.assertEqual(resp["status"], "unknown")
-        self.assertIs(resp["config_ok"], False)
+        self.assertEqual(rc, 0)
+        self.assertEqual(resp["status"], "ok")
+        self.assertIs(resp["config_ok"], True)
+        self.assertEqual([u["unit"] for u in resp["units"]],
+                         ["phy0-ap0", "phy0-ap1"])
         self.assertEqual(resp["units"][0]["targets"],
                          [{"type": "mac", "value": MAC}])
         self.assertEqual(resp["units"][1]["success"], True)
+        rc, resp, _ = self.run_agent("ban %s 60 phy1-ap0" % MAC)
+        self.assertEqual(rc, 1)
+        self.assertEqual(resp["results"],
+                         [{"unit": "phy1-ap0", "success": False}])
+        for argv in self.ubus_log():
+            self.assertNotIn("hostapd.phy1-ap0", argv)
 
     def test_allowed_bss_missing_from_ubus_list(self):
         self.write_state({"bans": {"phy0-ap0": [MAC], "phy0-ap1": []},
