@@ -9,6 +9,15 @@ positives, and a human has the final say.** The common constraint is not the
 building; it is that nobody can staff an overnight SOC, so an alert that
 needs immediate manual action at 3 a.m. is an alert that gets ignored.
 
+In industry terms, activeban is a **SOAR** (Security Orchestration,
+Automation and Response) system scaled down to a home, SOHO, or
+small-business LAN: detection → automatic ban → LLM post-ban review →
+human final judgement. Where enterprise SOAR assumes a staffed SOC
+working a queue of alerts, activeban assumes the opposite — nobody is
+watching at 3 a.m. — so the response happens first, the review happens
+afterwards, and the human judges the outcome rather than approving
+each action in advance.
+
 **The banning is the easy part. The point of activeban is the authority
 model**: who is allowed to ban, who is allowed to release, whose release
 outranks whose, and what stops the automation from flapping — that control
@@ -49,8 +58,8 @@ and pluggable:
     resolvers are not stopped)
   - nft WAN drop on the gateway (one unit) via an SSH forced command
   - Wi-Fi kick (hostapd deny + deauthenticate, one unit per
-    AP × BSS; implemented but not yet accepted on real hardware,
-    so registered disabled — see `docs/flint-kick.md`)
+    AP × BSS; accepted on real hardware and enabled on the
+    author's network — see `docs/flint-kick.md`)
   - anything else that can be scripted to the Unit interface —
     e.g. moving a client to a quarantine VLAN — is just another
     executor command.
