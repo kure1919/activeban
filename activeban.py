@@ -4475,11 +4475,17 @@ class Daemon:
                 or int(target.get("gen", 1)) != gen:
             return {"ok": False, "error": "stale verdict: no "
                     "matching machine provisional ban"}
+        keep_notify = False
         if verdict == "release":
             del data["provisional"][pid]
         else:
             target["verified"] = {"by": "llm", "at": now(),
                                   "reason": reason}
+            # 同一 BAN エピソード内の再検証 keep は通知しない。
+            # 材料更新（件数変化等）のたびに同じ継続通知が届く
+            # のを防ぐ。再検証自体は続け、release 判定は通知する。
+            keep_notify = not target.get("keep_notified")
+            target["keep_notified"] = True
         if not self._commit(data):
             return {"ok": False, "error": "state save failed"}
         label = "provisional [%s]" % rec["ip"]
@@ -4500,10 +4506,11 @@ class Daemon:
                     "applied": False, "confirmed": False}
         self.log.write("verdict_keep_provisional",
                        provisional_id=pid, ip=rec["ip"],
-                       reason=reason)
-        self._notify(self.msg["verdict_keep"].format(
-            label=label, detected=rec["reason"], reason=reason,
-            expires=rec["expires_at"]))
+                       reason=reason, notified=keep_notify)
+        if keep_notify:
+            self._notify(self.msg["verdict_keep"].format(
+                label=label, detected=rec["reason"], reason=reason,
+                expires=rec["expires_at"]))
         return {"ok": True, "result": "kept", "provisional": True,
                 "provisional_id": pid,
                 "executors": [rec["executor"]]}
@@ -4588,21 +4595,30 @@ class Daemon:
         if verdict == "keep":
             # keep は命令の新規作成や TTL 延長をしない。
             data = self._candidate()
+            # 同一 BAN エピソード内の再検証 keep は通知しない。
+            # 材料更新（新規宛先の件数変化等）で verified が
+            # 無効化され再検証が走るたび、同じ継続通知が届くの
+            # を防ぐ。再検証自体は続け、release は通知する。
+            keep_notify = not any(
+                data["bans"][mac][eid].get("keep_notified")
+                for eid in targets)
             for eid in targets:
                 data["bans"][mac][eid]["verified"] = {
                     "by": "llm", "at": now(), "reason": reason}
+                data["bans"][mac][eid]["keep_notified"] = True
             self._hist(data, mac, "verdict_keep",
                        trigger=rep.get("trigger"), reason=reason)
             if not self._commit(data):
                 return {"ok": False, "error": "state save failed"}
             self.log.write("verdict_keep", mac=mac, reason=reason,
-                           executors=targets)
-            self._notify(
-                self.msg["verdict_keep"].format(
-                    label=device_label(
-                        mac, (rep.get("device") or {}).get("name")),
-                    detected=rep["reason"], reason=reason,
-                    expires=rep["expires_at"]))
+                           executors=targets, notified=keep_notify)
+            if keep_notify:
+                self._notify(
+                    self.msg["verdict_keep"].format(
+                        label=device_label(
+                            mac, (rep.get("device") or {}).get("name")),
+                        detected=rep["reason"], reason=reason,
+                        expires=rep["expires_at"]))
             return {"ok": True, "result": "kept", "executors": targets}
         return {"ok": False, "error": "bad verdict"}
 

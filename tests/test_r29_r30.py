@@ -573,10 +573,24 @@ with tempfile.TemporaryDirectory() as tmp:
     check("R30 current-gen verdict accepted",
           res["ok"] and rec()["verified"] is not None)
     # material change after keep re-queues verification
+    d._flush_notifications()
+    spool = open(os.path.join(tmp, "spool.jsonl")).read()
+    check("keep verdict notified once",
+          spool.count("judged this dangerous") == 1)
     d.handle("machine", report(evidence={"n": 3}, reason="new"),
              detector_id="det-a")
     check("R30 material change after keep resets verified",
           rec()["verified"] is None)
+    pend = d.handle("llm", {"cmd": "pending"})["pending"][0]
+    res = d.handle("llm", {"cmd": "verdict", "mac": MAC,
+                           "req": pend["req"], "gen": pend["gen"],
+                           "executors": ["pihole"],
+                           "verdict": "keep", "reason": "still bad"})
+    d._flush_notifications()
+    spool = open(os.path.join(tmp, "spool.jsonl")).read()
+    check("repeat keep in same episode not re-notified",
+          res["ok"] and rec()["verified"] is not None
+          and spool.count("judged this dangerous") == 1)
 
 # --- R30: reports truncation holds automatic release ---
 with tempfile.TemporaryDirectory() as tmp:
