@@ -170,6 +170,22 @@ the drift2alert copy of this page has the detector side.
 | R105 | flint-kick agent required non-empty JSON stdout from `del_client`; a successful RPC returning no data would be reported as failure and never read back, breaking applied-record/refresh/release. | Exit 0 with empty stdout is accepted and the verdict comes from the `list_bans` read-back; non-zero exit and non-JSON output still fail; CHECK validation unchanged. Fixed in code; **gate**: record the real `del_client` stdout/rc on every AP before enabling (`docs/flint-kick.md` §3.4). |
 | R106 | The agent's mkdir-based lock had a stale-recovery race, and flock failure fell back to it, so two agents could drive ubus concurrently. | `flock` is a hard dependency; mkdir/stale-recovery lock removed; missing/unopenable/timed-out lock fails without any ubus operation. Fixed; **gate**: confirm BusyBox `flock -n` contention behaviour on every AP (§3.2; no `-w`, agent retries `-n`). |
 
+## R107–R108: keep-notification duplication and its deploy script
+
+Origin: on 2026-12-20 a home device was banned for a
+new-destination burst; each re-report with a changed domain count
+(39 → 40) invalidated the LLM verification, so re-verification ran
+and the "ban kept" notification was sent again at 00:07 and 02:07.
+The operator flagged the duplicate notices the next morning. The
+first fix (`739a74f`) notified a keep verdict only once per ban
+episode, tracked per executor command; R107 and R108 are reviews
+of that fix and of its deployment script.
+
+| ID | Finding | Response / current state |
+|---|---|---|
+| R107 | Keep-notification suppression was scoped to the verdict's executor group, so one ban (`req`) verified in separate material groups — or merged from a provisional ban carrying the same `req` — still notified once per group. | Suppression unit is MAC × `req`: the first keep marks every machine command of that `req` (verified state still changes only for the verdict targets), partial release keeps the suppression on survivors, and a provisional→MAC merge inheriting the `req` also inherits `keep_notified` (verified is not inherited; re-verification still runs, and a flip to release still notifies). Fixed; regression tests in `tests/test_r29_r30.py`. |
+| R108 | The one-off deploy script for that fix rolled back only on verify failure; under `set -e`, a failed second install or a failed `systemctl restart` exited with new files in place, and missing old files were silently skipped in the backup. | Procedure-only fix (script not in this repository): update-only with both old files present and backed up before install, every post-install failure routed through one rollback (restore both files, restart, verify), rollback failure reported explicitly with non-zero exit, policy.json permission forcing kept as a documented exception with failures fatal, `state.json` backed up but never auto-restored. Mock-tested (normal, install/restart/verify/permission failure, rollback failure). Documented outside this repo; no code change. |
+
 ## Numbers with no entry above
 
 R53–R57, R63–R64, R67, R70, R72, R75, R77, R95, R100, R102, R103 are
