@@ -3821,6 +3821,7 @@ class Daemon:
                     "reports_truncated": bool(
                         rec.get("reports_truncated")),
                     "reverify_count": 0,
+                    "keep_notified": bool(rec.get("keep_notified")),
                     "device": rec.get("device", {}),
                     "req": rec["req"], "gen": rec.get("gen", 1),
                     "seq": rec.get("seq", 0),
@@ -3834,6 +3835,12 @@ class Daemon:
                 # 材料の変化なので、追加が無ければ世代を更新する。
                 existing["expires_at"] = max(existing["expires_at"],
                                              rec["expires_at"])
+                # R107: 同一 req を引き継ぐ合流では keep 通知済み
+                # も引き継ぐ（verified は引き継がず再検証する）。
+                # 別 req の既存命令の通知状態は上書きしない。
+                if existing.get("req") == rec.get("req") and \
+                        rec.get("keep_notified"):
+                    existing["keep_notified"] = True
                 appended = False
                 for report in prov_reports:
                     if self._append_report(existing, report):
@@ -3867,6 +3874,7 @@ class Daemon:
                     "reports_truncated": bool(
                         rec.get("reports_truncated")),
                     "reverify_count": 0,
+                    "keep_notified": bool(rec.get("keep_notified")),
                     "device": rec.get("device", {}),
                     "req": rec["req"], "gen": rec.get("gen", 1),
                     "seq": rec.get("seq", 0),
@@ -4599,13 +4607,22 @@ class Daemon:
             # 材料更新（新規宛先の件数変化等）で verified が
             # 無効化され再検証が走るたび、同じ継続通知が届くの
             # を防ぐ。再検証自体は続け、release は通知する。
-            keep_notify = not any(
-                data["bans"][mac][eid].get("keep_notified")
-                for eid in targets)
+            # R107: 通知抑制単位は MAC × req。材料/gen が違う
+            # executor 群を別々に検証しても、同一 req では
+            # 初回だけ通知する。先に keep した executor が
+            # 部分解除されても残存命令に通知済みが残るよう、
+            # 同一 req の機械命令全体へ反映する（verified は
+            # verdict 対象だけ）。
+            same_req = [r for r in data["bans"][mac].values()
+                        if r.get("origin") == "machine"
+                        and r.get("req") == req]
+            keep_notify = not any(r.get("keep_notified")
+                                  for r in same_req)
+            for r in same_req:
+                r["keep_notified"] = True
             for eid in targets:
                 data["bans"][mac][eid]["verified"] = {
                     "by": "llm", "at": now(), "reason": reason}
-                data["bans"][mac][eid]["keep_notified"] = True
             self._hist(data, mac, "verdict_keep",
                        trigger=rep.get("trigger"), reason=reason)
             if not self._commit(data):

@@ -757,5 +757,47 @@ with tempfile.TemporaryDirectory() as tmp:
         activeban.call = orig_call
         activeban.open_no_redirect = orig_open
 
+# --- R107: keep notification once per MAC x req ---
+with tempfile.TemporaryDirectory() as tmp:
+    d, _ = make_daemon(tmp, neigh=NEIGH)
+    d.handle("machine", report(evidence={"n": 1},
+                               executors=["pihole", "nft-wan"]),
+             detector_id="det-a")
+    d.handle("machine", report(evidence={"n": 2}, reason="other"),
+             detector_id="det-a")
+    pend = d.handle("llm", {"cmd": "pending"})["pending"]
+    check("R107 same req, two pending groups",
+          len(pend) == 2
+          and len({x["req"] for x in pend}) == 1)
+    for x in pend:
+        res = d.handle("llm", {"cmd": "verdict", "mac": MAC,
+                               "req": x["req"], "gen": x["gen"],
+                               "executors": [x["executor"]],
+                               "verdict": "keep", "reason": "bad"})
+        assert res["ok"], res
+    d._flush_notifications()
+    spool = open(os.path.join(tmp, "spool.jsonl")).read()
+    check("R107 separate keeps, one notification",
+          spool.count("judged this dangerous") == 1)
+    # partial release of the first-kept executor, then material
+    # change + keep on the survivor: still no re-notification
+    d.handle("human", {"cmd": "release", "mac": MAC,
+                       "executors": ["pihole"]})
+    d.handle("machine", report(evidence={"n": 3}, reason="new",
+                               executors=["nft-wan"]),
+             detector_id="det-a")
+    pend = d.handle("llm", {"cmd": "pending"})["pending"]
+    for x in pend:
+        res = d.handle("llm", {"cmd": "verdict", "mac": MAC,
+                               "req": x["req"], "gen": x["gen"],
+                               "executors": [x["executor"]],
+                               "verdict": "keep", "reason": "bad"})
+        assert res["ok"], res
+    d._flush_notifications()
+    spool = open(os.path.join(tmp, "spool.jsonl")).read()
+    check("R107 partial release keeps suppression",
+          spool.count("judged this dangerous") == 1)
+
+
 print("%d/%d passed" % (passed, passed + failed))
 sys.exit(1 if failed else 0)

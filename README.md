@@ -64,11 +64,19 @@ and pluggable:
     e.g. moving a client to a quarantine VLAN — is just another
     executor command.
 
-> **Status: experimental "utakata" project** — *utakata* (泡沫) is foam on
-> water: here today, gone tomorrow. Built for the author's own network
-> and published in case it is useful to someone running a similarly
-> small, thinly staffed network. Maintenance is best-effort
-> and may stop at any time. No promotion, no roadmap.
+> **Status: v0.1 — in stable operation** since December 2026 on the
+> author's own network, with two enforcement kinds live (Pi-hole and
+> Wi-Fi kick) and a decoy sensor reporting in. Still an "utakata"
+> project — *utakata* (泡沫) is foam on water: here today, gone
+> tomorrow. Built for the author's own network and published in case
+> it is useful to someone running a similarly small, thinly staffed
+> network. Maintenance is best-effort and may stop at any time.
+> No promotion, no roadmap.
+>
+> **Stability:** only `main` is supported; there are no backports to
+> old tags. Patch releases (0.1.x) keep compatibility. Breaking
+> changes are reserved for the next minor version (0.2) and are
+> documented with their update procedure instead of migrated.
 
 ### Who this is for
 
