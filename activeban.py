@@ -5192,7 +5192,12 @@ def verify_loop(once=False):
             if once:
                 raise
             time.sleep(30)
-    model = conf.get("model", "gpt-4o-mini")
+    model = conf.get("model", "gpt-6-luna")
+    reasoning_effort = conf.get("reasoning_effort")
+    if reasoning_effort not in (None, "none", "low", "medium", "high"):
+        print(f"bad reasoning_effort {reasoning_effort!r}; ignoring",
+              file=sys.stderr)
+        reasoning_effort = None
     lang = conf.get("lang") or load_json(POLICY_PATH, {}).get("lang")
     hold_warned = {}  # (mac, req, gen, hold) -> 最終警告時刻（抑制）
     profiles_path = conf.get("profiles_file", PROFILES_PATH)
@@ -5265,6 +5270,8 @@ def verify_loop(once=False):
                         {"role": "user", "content": json.dumps(payload,
                                                                ensure_ascii=False)}],
                     "response_format": {"type": "json_object"}}
+            if reasoning_effort:
+                body["reasoning_effort"] = reasoning_effort
             req = urllib.request.Request(
                 "https://api.openai.com/v1/chat/completions",
                 data=json.dumps(body).encode(), method="POST")

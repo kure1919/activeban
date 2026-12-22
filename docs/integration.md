@@ -666,13 +666,16 @@ is a delivery failure and the notification spools as usual.
 `llm.json`:
 
 ```json
-{"api_key_file": "/etc/activeban/openai.key", "model": "gpt-4o-mini",
+{"api_key_file": "/etc/activeban/openai.key", "model": "gpt-6-luna",
+ "reasoning_effort": "low",
  "detector_prompts": {"drift2alert": "/etc/activeban/detector-prompts/drift2alert.txt"}}
 ```
 
 The verification service reads the API key from `api_key_file`, polls the
 daemon for pending machine bans, and sends its verdict through the socket.
-If the LLM call fails, the ban remains in place. Optional keys:
+If the LLM call fails, the ban remains in place. Optional keys: `reasoning_effort`
+(`none`/`low`/`medium`/`high`, passed through to the API when set;
+reasoning models otherwise default to medium effort per verdict),
 `lang` (overrides the policy language), `profiles_file` (path to the
 device profiles file, below). `detector_prompts` maps detector IDs (the
 values of policy `detectors`) to external prompt files holding that

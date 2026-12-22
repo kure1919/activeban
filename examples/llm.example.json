@@ -1,6 +1,7 @@
 {
   "api_key_file": "/etc/activeban/openai.key",
-  "model": "gpt-4o-mini",
+  "model": "gpt-6-luna",
+  "reasoning_effort": "low",
   "detector_prompts": {
     "example-detector": "/etc/activeban/detector-prompts/example-detector.txt"
   }
