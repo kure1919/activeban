@@ -186,6 +186,19 @@ of that fix and of its deployment script.
 | R107 | Keep-notification suppression was scoped to the verdict's executor group, so one ban (`req`) verified in separate material groups — or merged from a provisional ban carrying the same `req` — still notified once per group. | Suppression unit is MAC × `req`: the first keep marks every machine command of that `req` (verified state still changes only for the verdict targets), partial release keeps the suppression on survivors, and a provisional→MAC merge inheriting the `req` also inherits `keep_notified` (verified is not inherited; re-verification still runs, and a flip to release still notifies). Fixed; regression tests in `tests/test_r29_r30.py`. |
 | R108 | The one-off deploy script for that fix rolled back only on verify failure; under `set -e`, a failed second install or a failed `systemctl restart` exited with new files in place, and missing old files were silently skipped in the backup. | Procedure-only fix (script not in this repository): update-only with both old files present and backed up before install, every post-install failure routed through one rollback (restore both files, restart, verify), rollback failure reported explicitly with non-zero exit, policy.json permission forcing kept as a documented exception with failures fatal, `state.json` backed up but never auto-restored. Mock-tested (normal, install/restart/verify/permission failure, rollback failure). Documented outside this repo; no code change. |
 
+## R109–R110: decoy scan escalation review
+
+Origin: the operator's intent for the decoy sensor was "high-risk
+port = immediate BAN, many ports in a short window = scan = BAN",
+but warn/record contacts never escalated. Scan escalation by
+distinct-port count (`scan_distinct_ports`, default 5) was added
+2026-12-23 (`abdf63b`); R109 and R110 review that change.
+
+| ID | Finding | Response / current state |
+|---|---|---|
+| R109 | The sensor added `evidence.trigger`, but the SSH receiver enforces an exact evidence key set, so **every** REPORT — ban-port ones included — was refused as `bad evidence`. Unit tests on both sides passed; the combination was untested. | `trigger` is no longer sent; it stays in the local audit log. Wire contract unchanged, fixed trigger/TTL untouched. Receiver reason reworded to cover scan reports. Contract test pins the exact evidence key set on the sensor side. Fixed. |
+| R110 | `scan_distinct_ports` was converted per event with `int()`: 0/negative/1.9 turned a single warn contact into a REPORT; null/non-numeric crashed the detection loop on first contact. Config example lacked the key and described the old behaviour. | Threshold validated once at startup (int, 2..65535, bool rejected); bad config fails loudly at init. Config example and comments updated. Fixed. |
+
 ## Numbers with no entry above
 
 R53–R57, R63–R64, R67, R70, R72, R75, R77, R95, R100, R102, R103 are

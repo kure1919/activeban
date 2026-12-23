@@ -124,8 +124,11 @@ def validate(raw):
         "ip": str(src),
         "trigger": FIXED_TRIGGER,
         "ttl": FIXED_TTL,
-        "reason": "decoy contact on management port(s) %s"
-                  % ",".join(str(p) for p in sorted(set(ports))),
+        # R109: a report may be a single high-risk port or a scan
+        # across warn/record ports; wording covers both.
+        "reason": "decoy contact, %d distinct port(s): %s"
+                  % (distinct,
+                     ",".join(str(p) for p in sorted(set(ports)))),
         "evidence": ev,
     }
     # Resend dedupe identity, scoped to this authenticated
