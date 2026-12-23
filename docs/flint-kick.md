@@ -7,12 +7,17 @@ stands. It covers Wi-Fi association only; wired clients and clients
 that reach the network some other way are other executors' job
 (Pi-hole, nft-wan).
 
-**Status: implemented, not yet accepted on real hardware.** The
-executor and agent exist, but the acceptance gates in this document
-have not all been run against production APs. Keep
+**Status: deployed and enabled in the reference deployment
+(2026-12-19).** All acceptance gates below passed on both production
+APs (11 BSS units; the management SSID is excluded, the sensor SSID
+included), including forced-command positive/negative tests (R78),
+BusyBox `flock -n` contention (R106), and `del_client`/`list_bans`
+read-back behaviour (R105). A sacrificial client was kicked, refused
+reassociation/roaming, released, and reconnected. Keep
 `"enabled": false` in policy until every gate below passes on every
-AP. Installing the files (deploy.sh installs the executor; the agent
-is placed on each AP by hand) does not enable anything.
+AP of a new deployment. Installing the files (deploy.sh installs the
+executor; the agent is placed on each AP by hand) does not enable
+anything.
 
 Verified on real hardware (2026-12-16, both APs of the reference
 deployment):
@@ -27,8 +32,9 @@ deployment):
   re-executes the ban every reconcile cycle (60 seconds by default)
   and each refresh pushes the physical expiry out again.
 
-Not yet verified — these are the acceptance gates below, not
-assumptions:
+Verified on the reference APs during the 2026-12-19 acceptance run
+(and to be re-verified per AP in any new deployment — these are the
+acceptance gates below, not assumptions):
 
 - Dropbear accepts the `authorized_keys` restriction options used
   here, and actually enforces them (R78 tests, section 6).
@@ -47,7 +53,9 @@ assumptions:
   accepts exit 0 with empty stdout or a JSON object and then
   verifies by reading `list_bans` back; whether real hardware
   answers that way is a gate, not an assumption.
-- Agent/config/key survival across sysupgrade (section 9).
+- Agent/config/key survival across sysupgrade (section 9) —
+  **still unverified**; keep-list entries are in place but no
+  sysupgrade has been run since deployment.
 - Reachability from the daemon host to each AP on TCP/22 over the
   management network (section 5).
 

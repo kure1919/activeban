@@ -7,7 +7,13 @@ KEEP, human judgement always wins). The sensor itself lives in the
 drift2alert repository (`decoy_sensor.py`, independent systemd
 service, enabled per host via `enabled_sensors`).
 
-## daemon-side deployment (not yet deployed)
+## daemon-side deployment
+
+Deployed in the reference deployment on 2026-12-20: a three-face
+decoy sensor (server/human/IoT VLANs) reporting directly to the
+daemon, canary-proven on the human and IoT faces (detection →
+report → protected-MAC refusal). The steps below are the deployment
+procedure that was followed.
 
 1. Create the `qsensor` user; add it to the `activeban` socket group.
 2. Policy (`/etc/activeban/policy.json` **and** the clone-side copy —
