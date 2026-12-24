@@ -112,6 +112,10 @@ MESSAGES = {
                              "完了していません（{status}）。再試行を続けます。"),
         "recovered_executor": ("[activeban] executor {executor} の物理適用が"
                                "回復しました。"),
+        "unknown_executor": ("[activeban] executor {executor} の状態確認が"
+                             "{count}回連続で失敗しています（unknown）。"
+                             "物理適用が止まっている可能性があります。"
+                             "設定ファイルの権限等を確認してください。"),
         "correlation_alert": ("[activeban] 複数センサーの相関が成立しましたが、"
                               "人間の判断を優先して執行していません: {label} "
                               "detectors={detectors} 抑制理由={suppression}。"
@@ -158,6 +162,10 @@ MESSAGES = {
                              "Retrying."),
         "recovered_executor": ("[activeban] Executor {executor} has "
                                "recovered and applied its commands."),
+        "unknown_executor": ("[activeban] Executor {executor} state check "
+                             "has failed {count} times in a row (unknown). "
+                             "Physical enforcement may be stopped. "
+                             "Check config file permissions."),
         "correlation_alert": ("[activeban] Multi-sensor correlation "
                               "detected but not enforced, human judgement "
                               "takes priority: {label} "
@@ -199,6 +207,19 @@ def load_json(path, default):
             return json.load(f)
     except (OSError, json.JSONDecodeError):
         return default
+
+
+def load_json_required(path):
+    """必須設定用。読めない・壊れている場合はパス付きで即死する。
+
+    黙って空扱いにすると、権限不備で crash loop になっても
+    原因が見えない（2026-12-19/20 policy.json 600 事故）。
+    """
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, json.JSONDecodeError) as e:
+        raise SystemExit(f"cannot load required config {path}: {e}")
 
 
 class Log:
@@ -1283,6 +1304,7 @@ class Daemon:
         self._worker_lock = threading.Lock()
         self._last_reconcile_results = {}
         self._recon_status = {}  # executor -> 前回 status（通知遷移用）
+        self._recon_unknown_streak = {}  # executor -> unknown 連続回数
         # 通知は状態ロック外で送る。ロック内ではキューへ積むだけ。
         self._notify_lock = threading.Lock()
         self._notify_queue = []
@@ -3551,6 +3573,23 @@ class Daemon:
         elif status == "applied" and was_bad:
             self._notify(self.msg["recovered_executor"].format(
                 executor=executor_id))
+        # unknown（check 自体の失敗）は partial/failed と違い
+        # 一過性があり得るため、連続3回で1回だけ通知する。
+        # 2026-12-20〜23、check rc=4 が4864回続いても無通知で
+        # 物理適用が3日止まった事故の再発防止（項目64d）。
+        if status == "unknown":
+            streak = self._recon_unknown_streak.get(executor_id, 0) + 1
+            self._recon_unknown_streak[executor_id] = streak
+            if streak == 3:
+                self._notify(self.msg["unknown_executor"].format(
+                    executor=executor_id, count=streak))
+        else:
+            was_unknown_alerted = \
+                self._recon_unknown_streak.get(executor_id, 0) >= 3
+            self._recon_unknown_streak[executor_id] = 0
+            if was_unknown_alerted and status == "applied":
+                self._notify(self.msg["recovered_executor"].format(
+                    executor=executor_id))
 
     # --- ワーカー（Tick / Reconcile スレッド） ---
 
@@ -5350,7 +5389,7 @@ def main():
     args = ap.parse_args()
 
     if args.sub == "serve":
-        serve(load_json(POLICY_PATH, {}))
+        serve(load_json_required(POLICY_PATH))
         return
     if args.sub == "verify-loop":
         verify_loop(False)
