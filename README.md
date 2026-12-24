@@ -186,8 +186,24 @@ current mapping may already be another device), and a name matches only
 exactly — names have typos and duplicates, so several exact matches are
 ambiguous, not a match.
 
+Identification is not left to the detector. The daemon resolves
+IP→MAC itself, at event time, through the bundled resolver
+(`everytrust_resolver.py`) fed by the bundled collector
+(`collector/activeban-collect.sh`, which pulls the router's neighbor
+table and DHCP leases over SSH): sources are tried in a fixed
+priority (local neighbor table, router neighbor table, DHCP lease,
+detector-supplied client table, static reservations, then stale
+history), each attribution carries its source and age, and a
+later-learned mapping never rewrites an earlier event's attribution.
+This is the part that makes MAC-keyed enforcement work on a real LAN,
+where DHCP addresses rot, IPv6 privacy addresses rotate, and a
+detector often sees only an IP.
+
 A ban needs a MAC; an event whose MAC cannot be determined is reported
-for human judgement, never banned on a guess. When a device cannot be
+for human judgement, never banned on a guess (an executor that can
+act on IPs, such as nft WAN drop, may take a strictly-scoped
+provisional IP ban instead, which merges into the MAC ban once
+identification succeeds). When a device cannot be
 identified mechanically, the candidate rows of the device table are
 given to the LLM to infer the device from clues (OUI vendor from the
 MAC prefix, DHCP hostname, last IP, type, last seen) — and that
@@ -235,10 +251,13 @@ Details and the staged procedure are in
 ## Layout
 
 - `activeban.py` — daemon + CLI + LLM verification loop (single file, stdlib only)
-- `everytrust_resolver.py` — vendored copy of drift2alert's
+- `everytrust_resolver.py` — the IP→MAC resolver (event-time
+  attribution, fixed source priority); vendored copy of drift2alert's
   `resolver.py` body (byte-identical below the header; sync via
   drift2alert's `tools/sync_resolver.py`, guarded by
   `tests/test_resolver_sync.py`)
+- `collector/` — `activeban-collect.sh`: pulls router neighbor table
+  and DHCP leases into the resolver's feeds
 - `deploy.sh` — idempotent installer (users, files, systemd units, executors, collector; never touches state, never edits policy on its own)
 - `fw.d/` — executor commands speaking the Unit interface
   (`activeban-pihole`, `activeban-ip`, `activeban-flint`), the
