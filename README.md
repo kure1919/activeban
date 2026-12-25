@@ -66,12 +66,10 @@ and pluggable:
 
 > **Status: v0.1 — in stable operation** since December 2026 on the
 > author's own network, with two enforcement kinds live (Pi-hole and
-> Wi-Fi kick) and a decoy sensor reporting in. Still an "utakata"
-> project — *utakata* (泡沫) is foam on water: here today, gone
-> tomorrow. Built for the author's own network and published in case
-> it is useful to someone running a similarly small, thinly staffed
-> network. Maintenance is best-effort and may stop at any time.
-> No promotion, no roadmap.
+> Wi-Fi kick) and a decoy sensor reporting in. Built for a small,
+> thinly staffed network and published for anyone running one like
+> it. Issues and reports from real deployments are welcome; support
+> is best-effort.
 >
 > **Stability:** only `main` is supported; there are no backports to
 > old tags. Patch releases (0.1.x) keep compatibility. Breaking
