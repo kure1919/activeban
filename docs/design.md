@@ -103,7 +103,9 @@ with a physical timeout (nft element timeout, hostapd `ban_time`)
 expire on their own even if the daemon is down. The Pi-hole executor
 has no physical TTL: if the daemon stops, an applied DNS ban stays
 until the daemon returns or an administrator removes the client from
-the Pi-hole ban group directly.
+the Pi-hole ban group directly — and if the logical command still
+exists at restart, reconcile re-applies it. Emergency release order
+is in [`integration.md`](integration.md) section 7b.
 
 ## Enforcement choices
 
@@ -152,8 +154,11 @@ Rules:
   higher authority puts the device in **cooldown** (default 24 h):
   the same trigger class cannot re-ban it, and the refusal is
   logged. A *heavier* trigger class or a human can break a
-  cooldown; correlation-forced and test-class cases follow their
-  own rules below.
+  cooldown. Correlation-forced KEEP can break an LLM-release
+  cooldown (never a human-release cooldown or a HOLD; see
+  `decoy-sensor.md`, Correlation semantics); test-class bans are
+  exempt. Flap counts are recorded per trigger class and summed
+  per device for the HOLD decision.
 - **Flap damping**: if releases repeat for one device (default 2), automatic
   response for that device stops and the case is escalated to the human.
   The count is per ban episode (`req`) and trigger class: releasing
@@ -169,7 +174,8 @@ Rules:
 - **Do-not-block list**: MACs in `policy.json` (routers, servers, phones, …)
   are refused for *every* role. Judge exclusions by the harm of stopping the
   device, not by device category.
-- **TTL**: every ban expires (default 6 h). Expiry is not a "release" and
+- **Logical TTL**: every ban command expires (default 6 h); physical
+  release is reconcile-confirmed. Expiry is not a "release" and
   carries no cooldown.
 - **Repeat reports**: a further report about an already-banned device
   extends the TTL and, when its material (detector, trigger, reason,

@@ -627,7 +627,7 @@ from the baseline step.
 ## 10. Retirement
 
 Follow the general executor retirement procedure
-(integration.md section 7), in this order:
+(integration.md section 7b), in this order:
 
 1. Set `"enabled": false` in policy, keeping the registry entry,
    command, keys, and agent in place. Existing commands are

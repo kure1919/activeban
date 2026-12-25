@@ -125,24 +125,23 @@ required):
 {"device": {"mac": "AA:BB:CC:DD:EE:FF", "ip": "192.168.1.50", "name": "Living room bulb"}}
 ```
 
-When several fields are present they are cross-checked: if the MAC
-resolves to one device but the IP's owner at the event time is another,
-that disagreement is itself evidence (a stale DHCP mapping or possible
-spoofing) — it is logged and notified as a warning, and enforcement
-proceeds on the MAC.
-
-Resolution is mechanical and strictly ordered:
+Enforcement identity is resolved **MAC first, then IP**. An explicit
+MAC always wins; the reported IP and name are kept as evidence and
+review material. There is no automatic MAC/IP disagreement check or
+warning — a detector that can cross-check should say so in its
+evidence.
 
 1. **MAC** — exact match (normalized to uppercase). Always wins.
-2. **IP** — resolved to the MAC that held that IP **at the event time**,
-   using timestamped sources (DHCP lease/reservation table, ARP history,
-   a monitor's IP↔MAC history). Never resolve an IP through the
-   *current* mapping alone: DHCP addresses rot, and yesterday's IP may
-   be another device today.
-3. **Name** — normalized exact match only. Human-assigned names contain
-   typos, and the same name often exists on several devices (a set of
-   identical smart bulbs, for example); multiple exact matches are
-   *ambiguous*, not a match.
+2. **IP only** — the daemon resolves the current owner from the
+   latest valid collector data at acceptance time (router neighbor
+   table, then DHCP lease, then static reservations). This is
+   current attribution, not event-time history: a detector that
+   needs attribution as of an earlier observation must identify the
+   MAC then and send it. The one exception to "no MAC, no ban" is a
+   strictly-scoped provisional IP ban where an executor supports it
+   (section 7b).
+3. **Name** — never decides the enforcement MAC. It is profile
+   material for the LLM review only.
 
 Keep two kinds of identification separate:
 
@@ -775,7 +774,7 @@ first attempt. Stage it:
    still accepted and recorded; reconcile reports the executor
    `unknown`/unconfirmed and retries — the failure shape is
    "recorded, not yet applied", not "no ban".
-9. Only then connect the production detector, preferably through the JSON
+8. Only then connect the production detector, preferably through the JSON
    or SSH forced-command interface above.
 
 This sequence separates the four common failure points — account/role,
@@ -853,15 +852,18 @@ reason string.
 
 ### Procedure and limits
 
-1. Run the first probes with every executor disabled (command
-   accepted, enforcement pending). Any blockable device that can
-   issue a DNS query works as the probe device.
+Prerequisites for the full loop: a detector that reports the canary
+name, its prompt file deployed, the `test` trigger class in policy,
+and a permitted executor for the probe device. With every executor
+disabled the report returns `warn_only` and nothing is recorded —
+that confirms reachability and policy only, not the loop.
+1. Enable one executor for a sacrificial probe device that can issue
+   a DNS query.
 2. Confirm the full loop in order: DNS query → report accepted →
    Talk ban notice → LLM verdict release → Talk release notice.
 3. Re-run the probe immediately and confirm it is accepted again
    (no cooldown refusal in the response JSON).
-4. Repeat once with a real executor enabled and a sacrificial device,
-   and verify the state on the router/AP itself.
+4. Verify the physical state on the router/AP itself during the ban.
 5. Limits: the probe device must actually use the observed resolver —
    a client doing DNS-over-HTTPS to an outside resolver bypasses the
    DNS observation point and the probe will not fire. A device that

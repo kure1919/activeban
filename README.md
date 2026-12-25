@@ -135,8 +135,9 @@ Full detail: [`docs/design.md`](docs/design.md#canary-probe-in-full).
 ## Layout
 
 - `activeban.py` — daemon + CLI + LLM verification loop (single file, stdlib only)
-- `everytrust_resolver.py` — the IP→MAC resolver (event-time
-  attribution, fixed source priority); vendored copy of drift2alert's
+- `everytrust_resolver.py` — the IP→MAC resolver library (current
+  and event-time attribution; the daemon uses current attribution);
+  vendored copy of drift2alert's
   `resolver.py` body (byte-identical below the header; sync via
   drift2alert's `tools/sync_resolver.py`, guarded by
   `tests/test_resolver_sync.py`)
@@ -169,8 +170,8 @@ Full detail: [`docs/design.md`](docs/design.md#canary-probe-in-full).
 
 ## Quick start
 
-1. Create users/groups: a system group `activeban`; a daemon user; `qllm` and
-   `qdetect` system users, both in group `activeban`. Map them in `policy.json`
+1. Users and groups (`activeban`, `quarantine`, `qllm`, `qdetect`) are
+   created by `deploy.sh`; map the role accounts in `policy.json`
    (`role_users`).
 2. Keep every executor `enabled: false` in policy until its own
    configuration is ready. With no permitted executor, a ban is
@@ -190,12 +191,16 @@ Full detail: [`docs/design.md`](docs/design.md#canary-probe-in-full).
      `examples/make_device_profiles.py`, then fill in each device's
      `expected` summary
    Decide `do_not_block`, each executor's targets and
-   `release_unowned` before enabling anything. `deploy.sh` installs
-   files, users and units (secret files `root:<reader>`, mode `640`);
-   it does not configure executor targets (`fw-target.conf`), the
+   `release_unowned` before enabling anything.
+4. Run `sudo ./deploy.sh`. It creates the users/groups and installs
+   files and units (secret files `root:<reader>`, mode `640`); it
+   does not configure executor targets (`fw-target.conf`), the
    collector's keys and schedule, or the detector prompt files named
    in `llm.json` — see [`docs/integration.md`](docs/integration.md).
-4. `systemctl enable --now activeban activeban-verify`.
+   Then `systemctl enable --now activeban activeban-verify`.
+   Editing `policy.json` afterwards does not change a running
+   daemon: re-run `deploy.sh` to install it and restart the
+   services.
 5. Smoke-test the policy (as root = human), executors still disabled:
    - `activeban.py ban <a protected MAC>` → refused
    - `activeban.py ban <a test device MAC> --ttl 60` → `warn_only`,

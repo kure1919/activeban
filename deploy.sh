@@ -39,7 +39,9 @@ set -eu
 SRC=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 
 # --- group and users ---
-getent group activeban >/dev/null || groupadd -r activeban
+for g in activeban quarantine qllm; do
+  getent group "$g" >/dev/null || groupadd -r "$g"
+done
 id qdetect >/dev/null 2>&1 || useradd -r -g activeban -s /usr/sbin/nologin -M qdetect
 id qllm >/dev/null 2>&1 || useradd -r -g activeban -s /usr/sbin/nologin -M qllm
 id quarantine >/dev/null 2>&1 || useradd -r -g activeban -s /usr/sbin/nologin -M quarantine
@@ -74,7 +76,7 @@ install -m 0755 "$SRC/collector/activeban-collect.sh" /usr/local/sbin/activeban-
 # --- configuration ---
 install -d -o root -g activeban -m 0750 /etc/activeban
 if [ -f "$SRC/policy.json" ]; then
-  install -m 0644 -o root -g root "$SRC/policy.json" /etc/activeban/policy.json
+  install -m 0640 -o root -g activeban "$SRC/policy.json" /etc/activeban/policy.json
   echo "policy : installed from $SRC/policy.json"
 elif [ -f /etc/activeban/policy.json ]; then
   echo "policy : keeping existing /etc/activeban/policy.json"
