@@ -326,6 +326,25 @@ echo '{"mac":"AA:BB:CC:DD:EE:FF","ip":"192.168.1.50","trigger":"intel",
   | activeban.py report --json-stdin
 ```
 
+## Roadmap
+
+Direction only — no dates, no promises. Roughly in the order they
+are likely to land:
+
+- **Port-scan tripwires on the gateway and servers** — hosts forward
+  their firewall drop logs to one classifier, so scan attempts that
+  die at a VLAN boundary or inside the server segment still report.
+- **Pluggable notification backends** — Talk today; SMTP, webhook
+  and a generic command backend next, all sending the same notices.
+- **Quarantine for wired and virtual machines** — Wi-Fi kick and
+  DNS ban cover wireless clients; a hypervisor-side executor would
+  cover wired and VM hosts the same way.
+- **Suricata detector adapter** — with warning-level escalation:
+  repeated low-severity signals combine into a ban, still reviewed
+  by the LLM afterwards.
+- **Gateway WAN drop enforcement** — enable and prove the nft WAN
+  executor, including provisional IP bans before a MAC is known.
+
 ## License
 
 MIT — see `LICENSE`.
