@@ -4,65 +4,71 @@
 
 An **AI-driven active ban system** for home, SOHO, and small-business
 networks run by one or a few administrators: **machine detection bans
-a device immediately, an LLM reviews the ban afterwards and releases false
-positives, and a human has the final say.** The common constraint is not the
-building; it is that nobody can staff an overnight SOC, so an alert that
-needs immediate manual action at 3 a.m. is an alert that gets ignored.
+a device immediately, an LLM reviews the ban afterwards and releases
+false positives, and a human has the final say.**
 
-In industry terms, activeban is a **SOAR** (Security Orchestration,
-Automation and Response) system scaled down to a home, SOHO, or
-small-business LAN: detection → automatic ban → LLM post-ban review →
-human final judgement. Where enterprise SOAR assumes a staffed SOC
-working a queue of alerts, activeban assumes the opposite — nobody is
-watching at 3 a.m. — so the response happens first, the review happens
-afterwards, and the human judges the outcome rather than approving
-each action in advance.
+The direction is the opposite of the usual perimeter tool. An IPS asks
+*which outside address should be refused*; activeban asks *which of
+our own devices has lost trust, and who may give that trust back*. The
+LLM is not a gatekeeper before the block — it is the cleanup crew
+after it, releasing false positives while nobody is awake.
 
-**The banning is the easy part. The point of activeban is the authority
-model**: who is allowed to ban, who is allowed to release, whose release
-outranks whose, and what stops the automation from flapping — that control
-layer is what this project is. (The full model is under
-[Authority model](#authority-model) below.)
+In industry terms this is a **SOAR** system scaled down to a small
+LAN. Enterprise SOAR assumes a staffed SOC working a queue; activeban
+assumes nobody is watching at 3 a.m., so the response happens first,
+the review afterwards, and the human judges the outcome instead of
+approving each action in advance.
 
-Around that core, activeban is the *control layer* only. Detection (what
-looks dangerous) and enforcement (how a ban is applied) are both external
-and pluggable:
+## Why this exists
 
-- **Detection** feeds events into activeban (`report`). Anything that can call
-  a CLI — or pipe one JSON object to `report --json-stdin` — works: a DNS
-  monitor, Suricata, Zeek, a log watcher, …
-  A published detector that speaks this contract:
-  [drift2alert](https://github.com/kure1919/drift2alert), a LAN
-  baseline anomaly monitor (DNS via Pi-hole today, router flow data
-  planned). It is one detector among possible ones, not a required part.
-- **Enforcement** is delegated to registered executor commands
-  (independent executors: Pi-hole DNS ban, nft WAN drop, Wi-Fi kick),
-  each reconciled separately against the daemon's command state;
-  partial failure keeps the successful defences. Every executor
-  speaks the same **Unit interface**: `check` (no arguments) reports
-  each unit it manages, and `ban` / `release` name the units to act
-  on (`--units`). What a unit is — a Pi-hole server, the gateway, a
-  Wi-Fi BSS — is the executor's own composition; the daemon does not
-  know it, and units succeed or fail independently. There is no
-  legacy `ban_cmd` / `release_cmd` pair and no compatibility with
-  old daemon/policy/state/interface versions: this is early
-  development, currently deployed on the author's own network, and
-  breaking changes are documented with their update procedure
-  instead of migrated.
-  See `docs/integration.md` sections 4 and 7. Included executors:
-  - Pi-hole v6 — REST API: the client (by MAC) is assigned to a
-    dedicated group carrying a deny-all regex, per configured
-    instance (each server is one unit, so a one-sided success is
-    kept and repaired, not rolled back), so its name resolution
-    dies (DNS-layer only: direct-IP traffic and outside DoH
-    resolvers are not stopped)
-  - nft WAN drop on the gateway (one unit) via an SSH forced command
-  - Wi-Fi kick (hostapd deny + deauthenticate, one unit per
-    AP × BSS; accepted on real hardware and enabled on the
-    author's network — see `docs/flint-kick.md`)
-  - anything else that can be scripted to the Unit interface —
-    e.g. moving a client to a quarantine VLAN — is just another
-    executor command.
+Home and small-business networks are full of devices whose firmware is
+rarely updated and whose vendor clouds are mass targets — IoT gear,
+printers, cameras, POS terminals. The person responsible cannot staff
+an overnight SOC, and an alert that needs manual action at 3 a.m. is
+an alert that gets ignored. So the response is automatic, and the
+safety engineering lives in the *authority structure* — who may ban,
+who may release, what stops the automation flapping — not in hoping
+the detector is accurate. Full reasoning:
+[`docs/design.md`](docs/design.md#why-this-exists).
+
+## What it is not
+
+- **Not an IDS.** Detection is external and pluggable — a DNS monitor,
+  Suricata, Zeek, a log watcher. Anything that can call the CLI or
+  pipe one JSON object works.
+- **Not a WAF or inbound IPS.** Those are IP-keyed and face outward;
+  activeban is MAC-keyed and faces inward, at devices you own.
+- **Not a guarantee against a targeted attacker** already inside the
+  LAN. It is a first-response system for commodity device compromise.
+
+Details: [`docs/design.md`](docs/design.md#what-activeban-is-not).
+
+## How it works
+
+```
+detector ──report──▶ activeban daemon ──▶ executor commands ──▶ router/AP
+                          │  ▲
+              LLM review ─┘  └── verdict: release (false positive)
+              (separate user)     or keep (with reason, notified)
+                          │
+                     notifications (Nextcloud Talk, with offline spool)
+                          │
+                     human can ban / release / override at any time
+                     every ban expires by TTL
+```
+
+- **Detection** is external. A published detector speaking this
+  contract: [drift2alert](https://github.com/kure1919/drift2alert), a
+  LAN baseline anomaly monitor. One detector among possible ones, not
+  a required part.
+- **Enforcement** is delegated to executor commands speaking one
+  **Unit interface** (`check` / `ban` / `release` over named units),
+  reconciled independently — partial failure keeps the successful
+  defences and repairs the rest. Included: Pi-hole v6 DNS ban (one
+  unit per server), nft WAN drop on the gateway, Wi-Fi kick (hostapd
+  deny + deauthenticate, one unit per AP × BSS, enabled on the
+  author's network — see `docs/flint-kick.md`). Anything scriptable
+  to the Unit interface is just another executor.
 
 > **Status: v0.1 — in stable operation** since December 2026 on the
 > author's own network, with two enforcement kinds live (Pi-hole and
@@ -78,173 +84,45 @@ and pluggable:
 
 ### Who this is for
 
-A household, a SOHO network, or a small business where IT is one person —
-or a few people who also have other jobs — and there is no overnight
-monitoring desk. The design assumes a manageable LAN whose devices can be
-inventoried by MAC, detectors and executors the administrator controls,
-and a human who reviews outcomes later rather than approving every ban in
-advance. It is not a substitute for a staffed SOC, a NAC product, or
-endpoint management in a larger organisation.
+A household, a SOHO network, or a small business where IT is one
+person — or a few people who also have other jobs — and there is no
+overnight monitoring desk. The design assumes a manageable LAN whose
+devices can be inventoried by MAC, detectors and executors the
+administrator controls, and a human who reviews outcomes later rather
+than approving every ban in advance.
 
-## How it works
+## The authority model, in brief
 
-```
-detector ──report──▶ activeban daemon ──▶ external ban command ──▶ router/AP
-                          │  ▲
-              LLM review ─┘  └── verdict: release (false positive)
-              (separate user)     or keep (with reason, notified)
-                          │
-                     notifications (Nextcloud Talk, with offline spool)
-                          │
-                     human can ban / release / override at any time
-                     every ban expires by TTL
-```
+Authority comes from the **Unix UID** connecting to the daemon's
+socket (`SO_PEERCRED`), never from a CLI flag: the detector account
+may only `report`, the LLM account may only submit verdicts (direct
+`release` is refused), root may do everything. A release starts a
+**cooldown** so the same trigger cannot immediately re-ban; repeated
+releases **flap-damp** into human escalation; a **do-not-block list**
+is refused for every role; every ban **expires by TTL**; if the LLM
+API is unreachable, bans stay. Detector-observed strings are treated
+as data, never instructions, and judgement rules live in
+administrator-installed prompt files a report cannot select.
+Full rules: [`docs/design.md`](docs/design.md#authority-rules-in-full).
 
-### Authority model
+## Device identity, in brief
 
-The interesting part is *who is allowed to do what*. Authority is never taken
-from a CLI argument (a `--as human` flag would be self-asserted); it is
-derived from the **Unix UID of the client connecting to the daemon's socket**
-(`SO_PEERCRED`):
+Bans are keyed by **MAC**, and identification is not left to the
+detector: the daemon resolves IP→MAC itself, at event time, through
+the bundled resolver and collector (router neighbor table and DHCP
+leases over SSH), with fixed source priority and provenance on every
+attribution. DHCP addresses rot and IPv6 privacy addresses rotate;
+an event whose MAC cannot be determined is reported for human
+judgement, never banned on a guess.
+Full detail: [`docs/design.md`](docs/design.md#device-identity-in-full).
 
-| role | who | can |
-|---|---|---|
-| `machine` | detector account (`qdetect`) | submit events (`report`) only |
-| `llm` | verification service account (`qllm`) | submit verdicts only (`pending` + `verdict`); direct `release` is refused |
-| `human` | root | everything |
+## Canary probe, in brief
 
-Rules:
-
-- **Hierarchy**: human > llm > machine. The LLM is verdict-only: it can
-  release a machine ban — including a machine provisional IP ban
-  (MAC not yet identified) — only through a `verdict` carrying the
-  episode `req`/`gen` (a provisional verdict must also match
-  `provisional_id` and `executor` exactly), never by direct
-  `release`, and never a human ban. A provisional KEEP does not
-  extend the TTL, and a provisional RELEASE removes only that
-  provisional command, creating no cooldown, flap count, or HOLD;
-  once the MAC is identified and the ban merges into a normal MAC
-  ban, normal verification applies. A release of a normal ban by a
-  higher authority puts the device in **cooldown** (default 24 h):
-  the same trigger class cannot re-ban it, and the refusal is
-  logged. Only a *heavier* trigger class or a human can break a
-  cooldown.
-- **Flap damping**: if releases repeat for one device (default 2), automatic
-  response for that device stops and the case is escalated to the human.
-  The count is per ban episode (`req`) and trigger class: releasing
-  several executors of one episode — together or one by one, even
-  across a restart — counts once, while distinct episodes count
-  individually even in one bulk release. The cooldown suppression
-  deadline and the flap release count are separate: expiry of the
-  deadline permits re-ban but does not reset the count, and a hold is
-  cleared only by human `unhold` (which also resets the count).
-  Test-class releases and TTL expiry do not count.
-  There is deliberately **no global ban cap** — if a vendor cloud is
-  compromised, most of your devices may need banning at once.
-- **Do-not-block list**: MACs in `policy.json` (routers, servers, phones, …)
-  are refused for *every* role. Judge exclusions by the harm of stopping the
-  device, not by device category.
-- **TTL**: every ban expires (default 6 h). Expiry is not a "release" and
-  carries no cooldown.
-- **Repeat reports**: a further report about an already-banned device
-  extends the TTL and, when its material (detector, trigger, reason,
-  evidence) is new, is accumulated into the ban's report list and the
-  device history — never silently dropped. New material (including a
-  changed reported IP) advances the verification generation and any
-  earlier verdict is refused as stale, so the final verdict reflects
-  every detector that spoke; an identical resend changes no
-  verification material and does not rewind the recorded reason or
-  evidence to an older report.
-- **Fail-closed review**: if the LLM API is unreachable, bans stay in place.
-
-The LLM receives detection data as structured JSON. Device names and
-detector-observed strings are attacker-controlled data: the review prompt
-treats them strictly as data, never as instructions. The daemon's common
-judgement rules are detector-independent; detector-specific knowledge
-(how to read that detector's `evidence`, what counts as sufficient
-material) lives in administrator-installed external prompt files, chosen
-by the authenticated detector identity — a report cannot supply or
-select its own judgement rules, and `evidence` is opaque to the daemon.
-If a needed prompt file is missing or a report's detector is unknown
-or no longer registered (even if its prompt file remains),
-verification is held programmatically — the daemon's
-`verification_hold` is honoured by the verify loop and no API call is
-made — and the ban stands until a human or the TTL releases it.
-
-### Device identity
-
-Detectors identify a device by MAC, IP, and human-assigned name —
-send **everything known at once** in one object
-(`{"mac": ..., "ip": ..., "name": ...}`, at least one field), because
-the extra fields are both cross-checks (a MAC/IP disagreement is itself
-evidence) and inference material for the LLM. Resolution is
-strictly ordered: **MAC first, then IP, then name**. An IP is resolved
-to the MAC that held it *at the event time* (DHCP addresses rot; the
-current mapping may already be another device), and a name matches only
-exactly — names have typos and duplicates, so several exact matches are
-ambiguous, not a match.
-
-Identification is not left to the detector. The daemon resolves
-IP→MAC itself, at event time, through the bundled resolver
-(`everytrust_resolver.py`) fed by the bundled collector
-(`collector/activeban-collect.sh`, which pulls the router's neighbor
-table and DHCP leases over SSH): sources are tried in a fixed
-priority (local neighbor table, router neighbor table, DHCP lease,
-detector-supplied client table, static reservations, then stale
-history), each attribution carries its source and age, and a
-later-learned mapping never rewrites an earlier event's attribution.
-This is the part that makes MAC-keyed enforcement work on a real LAN,
-where DHCP addresses rot, IPv6 privacy addresses rotate, and a
-detector often sees only an IP.
-
-A ban needs a MAC; an event whose MAC cannot be determined is reported
-for human judgement, never banned on a guess (an executor that can
-act on IPs, such as nft WAN drop, may take a strictly-scoped
-provisional IP ban instead, which merges into the MAC ban once
-identification succeeds). When a device cannot be
-identified mechanically, the candidate rows of the device table are
-given to the LLM to infer the device from clues (OUI vendor from the
-MAC prefix, DHCP hostname, last IP, type, last seen) — and that
-inference is always reported **with a warning that it is an estimate**.
-Human-facing notifications lead with the device name (nobody manages a
-fleet by MAC address); internally, profiles, the do-not-block list and
-enforcement stay keyed by MAC. The device table is meant to be
-generated from the name registry, the DHCP lease/reservation table,
-IP↔MAC history and an OUI table — see
-[`docs/integration.md`](docs/integration.md) §1, "Device identification".
-
-The review also needs *context*, in fixed fields rather than prose:
-each table row carries an `expected` summary in a fixed three-part
-shape (normal destinations / volume and timing / what it never does),
-and each event carries a counted `recent` block (window, counts, top
-and *new* destinations) plus a `baseline` block when the detector has
-history — or an explicit `"baseline": null` when it has none.
-Worked examples for DNS, IDS and minimal detectors are in
-[`docs/integration.md`](docs/integration.md) §1, "Event context".
-
-### Canary probe: test the whole loop without opening a hole
-
-End-to-end testing needs a trigger a device can fire on demand — but a
-dedicated test URL would mean a new listening service, i.e. new attack
-surface. activeban uses a **DNS canary** instead:
-
-- The probe name is `canary.activeban.invalid` (`.invalid` is reserved by
-  RFC 2606: it never resolves and is never registered). No server exists.
-- A DNS-observing detector (e.g. a Pi-hole watcher) reports any query for
-  that name as `trigger: "canary"`, TTL 300 s. Opening
-  `http://canary.activeban.invalid/` in a browser fires the DNS query
-  first; the page failing to load is expected.
-- The ban runs the full pipeline — enforcement, Talk notification, LLM
-  review — and the reviewer is instructed, by that detector's external
-  prompt file, to release a matching canary as a deliberate test probe
-  (the canary rule is detector knowledge, not daemon knowledge).
-- `canary` maps to a dedicated `test` class in `policy.json`: releasing a
-  test ban sets **no cooldown** and does not count toward flap damping,
-  so the probe can be re-run immediately. Protected MACs are still
-  refused, as for every trigger.
-
-Details and the staged procedure are in
-[`docs/integration.md`](docs/integration.md) §7–8.
+The whole loop can be tested without opening a hole: a DNS query for
+`canary.activeban.invalid` (RFC 2606, never resolves) is reported as
+a test-class ban with a 300 s TTL, runs enforcement, notification and
+LLM review, and sets no cooldown on release.
+Full detail: [`docs/design.md`](docs/design.md#canary-probe-in-full).
 
 ## Layout
 

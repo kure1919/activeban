@@ -118,6 +118,152 @@ element timeout, so expiry does not depend on the daemon being alive).
   and repairs the rest on the next reconcile — it does not roll the
   successful unit back.
 
+## Authority rules in full
+
+The interesting part is *who is allowed to do what*. Authority is never taken
+from a CLI argument (a `--as human` flag would be self-asserted); it is
+derived from the **Unix UID of the client connecting to the daemon's socket**
+(`SO_PEERCRED`):
+
+| role | who | can |
+|---|---|---|
+| `machine` | detector account (`qdetect`) | submit events (`report`) only |
+| `llm` | verification service account (`qllm`) | submit verdicts only (`pending` + `verdict`); direct `release` is refused |
+| `human` | root | everything |
+
+Rules:
+
+- **Hierarchy**: human > llm > machine. The LLM is verdict-only: it can
+  release a machine ban — including a machine provisional IP ban
+  (MAC not yet identified) — only through a `verdict` carrying the
+  episode `req`/`gen` (a provisional verdict must also match
+  `provisional_id` and `executor` exactly), never by direct
+  `release`, and never a human ban. A provisional KEEP does not
+  extend the TTL, and a provisional RELEASE removes only that
+  provisional command, creating no cooldown, flap count, or HOLD;
+  once the MAC is identified and the ban merges into a normal MAC
+  ban, normal verification applies. A release of a normal ban by a
+  higher authority puts the device in **cooldown** (default 24 h):
+  the same trigger class cannot re-ban it, and the refusal is
+  logged. Only a *heavier* trigger class or a human can break a
+  cooldown.
+- **Flap damping**: if releases repeat for one device (default 2), automatic
+  response for that device stops and the case is escalated to the human.
+  The count is per ban episode (`req`) and trigger class: releasing
+  several executors of one episode — together or one by one, even
+  across a restart — counts once, while distinct episodes count
+  individually even in one bulk release. The cooldown suppression
+  deadline and the flap release count are separate: expiry of the
+  deadline permits re-ban but does not reset the count, and a hold is
+  cleared only by human `unhold` (which also resets the count).
+  Test-class releases and TTL expiry do not count.
+  There is deliberately **no global ban cap** — if a vendor cloud is
+  compromised, most of your devices may need banning at once.
+- **Do-not-block list**: MACs in `policy.json` (routers, servers, phones, …)
+  are refused for *every* role. Judge exclusions by the harm of stopping the
+  device, not by device category.
+- **TTL**: every ban expires (default 6 h). Expiry is not a "release" and
+  carries no cooldown.
+- **Repeat reports**: a further report about an already-banned device
+  extends the TTL and, when its material (detector, trigger, reason,
+  evidence) is new, is accumulated into the ban's report list and the
+  device history — never silently dropped. New material (including a
+  changed reported IP) advances the verification generation and any
+  earlier verdict is refused as stale, so the final verdict reflects
+  every detector that spoke; an identical resend changes no
+  verification material and does not rewind the recorded reason or
+  evidence to an older report.
+- **Fail-closed review**: if the LLM API is unreachable, bans stay in place.
+
+The LLM receives detection data as structured JSON. Device names and
+detector-observed strings are attacker-controlled data: the review prompt
+treats them strictly as data, never as instructions. The daemon's common
+judgement rules are detector-independent; detector-specific knowledge
+(how to read that detector's `evidence`, what counts as sufficient
+material) lives in administrator-installed external prompt files, chosen
+by the authenticated detector identity — a report cannot supply or
+select its own judgement rules, and `evidence` is opaque to the daemon.
+If a needed prompt file is missing or a report's detector is unknown
+or no longer registered (even if its prompt file remains),
+verification is held programmatically — the daemon's
+`verification_hold` is honoured by the verify loop and no API call is
+made — and the ban stands until a human or the TTL releases it.
+
+## Device identity in full
+
+Detectors identify a device by MAC, IP, and human-assigned name —
+send **everything known at once** in one object
+(`{"mac": ..., "ip": ..., "name": ...}`, at least one field), because
+the extra fields are both cross-checks (a MAC/IP disagreement is itself
+evidence) and inference material for the LLM. Resolution is
+strictly ordered: **MAC first, then IP, then name**. An IP is resolved
+to the MAC that held it *at the event time* (DHCP addresses rot; the
+current mapping may already be another device), and a name matches only
+exactly — names have typos and duplicates, so several exact matches are
+ambiguous, not a match.
+
+Identification is not left to the detector. The daemon resolves
+IP→MAC itself, at event time, through the bundled resolver
+(`everytrust_resolver.py`) fed by the bundled collector
+(`collector/activeban-collect.sh`, which pulls the router's neighbor
+table and DHCP leases over SSH): sources are tried in a fixed
+priority (local neighbor table, router neighbor table, DHCP lease,
+detector-supplied client table, static reservations, then stale
+history), each attribution carries its source and age, and a
+later-learned mapping never rewrites an earlier event's attribution.
+This is the part that makes MAC-keyed enforcement work on a real LAN,
+where DHCP addresses rot, IPv6 privacy addresses rotate, and a
+detector often sees only an IP.
+
+A ban needs a MAC; an event whose MAC cannot be determined is reported
+for human judgement, never banned on a guess (an executor that can
+act on IPs, such as nft WAN drop, may take a strictly-scoped
+provisional IP ban instead, which merges into the MAC ban once
+identification succeeds). When a device cannot be
+identified mechanically, the candidate rows of the device table are
+given to the LLM to infer the device from clues (OUI vendor from the
+MAC prefix, DHCP hostname, last IP, type, last seen) — and that
+inference is always reported **with a warning that it is an estimate**.
+Human-facing notifications lead with the device name (nobody manages a
+fleet by MAC address); internally, profiles, the do-not-block list and
+enforcement stay keyed by MAC. The device table is meant to be
+generated from the name registry, the DHCP lease/reservation table,
+IP↔MAC history and an OUI table — see
+[`docs/integration.md`](docs/integration.md) §1, "Device identification".
+
+The review also needs *context*, in fixed fields rather than prose:
+each table row carries an `expected` summary in a fixed three-part
+shape (normal destinations / volume and timing / what it never does),
+and each event carries a counted `recent` block (window, counts, top
+and *new* destinations) plus a `baseline` block when the detector has
+history — or an explicit `"baseline": null` when it has none.
+Worked examples for DNS, IDS and minimal detectors are in
+[`docs/integration.md`](docs/integration.md) §1, "Event context".
+
+## Canary probe in full
+
+End-to-end testing needs a trigger a device can fire on demand — but a
+dedicated test URL would mean a new listening service, i.e. new attack
+surface. activeban uses a **DNS canary** instead:
+
+- The probe name is `canary.activeban.invalid` (`.invalid` is reserved by
+  RFC 2606: it never resolves and is never registered). No server exists.
+- A DNS-observing detector (e.g. a Pi-hole watcher) reports any query for
+  that name as `trigger: "canary"`, TTL 300 s. Opening
+  `http://canary.activeban.invalid/` in a browser fires the DNS query
+  first; the page failing to load is expected.
+- The ban runs the full pipeline — enforcement, Talk notification, LLM
+  review — and the reviewer is instructed, by that detector's external
+  prompt file, to release a matching canary as a deliberate test probe
+  (the canary rule is detector knowledge, not daemon knowledge).
+- `canary` maps to a dedicated `test` class in `policy.json`: releasing a
+  test ban sets **no cooldown** and does not count toward flap damping,
+  so the probe can be re-run immediately. Protected MACs are still
+  refused, as for every trigger.
+
+Details and the staged procedure are in
+[`docs/integration.md`](docs/integration.md) §7–8.
+
 ## What activeban is not
 
 - Not an IDS. Bring your own detection (DNS baselines, Suricata, Zeek,
