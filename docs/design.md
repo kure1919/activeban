@@ -64,9 +64,11 @@ The daemon accepts commands on a Unix socket and maps the peer UID
 never from request parameters: a compromised detector can spam events but
 cannot release anything; a prompt-injected LLM can at worst release machine
 bans through a `req`/`gen`-matched verdict (direct release is refused),
-never human or provisional bans, and every release it makes starts a cooldown that
-prevents the detector from immediately re-banning the same device for the
-same reason.
+never a human ban or a forced-KEEP ban. Releasing a normal machine
+ban starts a cooldown that prevents the detector from immediately
+re-banning the same device for the same reason; releasing a
+provisional IP ban is also possible and carries no cooldown, flap
+count or HOLD (see Authority rules in full).
 
 ### Mandate
 
@@ -95,9 +97,13 @@ when releases repeat.
 
 The daemon runs unprivileged and holds no network credentials beyond what
 its enforcement commands need. Stopping it (or the host it runs on) stops
-new bans; existing bans expire by TTL or by the enforcement layer's own
-timeout if it has one (the OpenWrt example passes the TTL to nftables as an
-element timeout, so expiry does not depend on the daemon being alive).
+new bans. The TTL is a property of the logical command; physical
+release is confirmed by reconcile while the daemon runs. Executors
+with a physical timeout (nft element timeout, hostapd `ban_time`)
+expire on their own even if the daemon is down. The Pi-hole executor
+has no physical TTL: if the daemon stops, an applied DNS ban stays
+until the daemon returns or an administrator removes the client from
+the Pi-hole ban group directly.
 
 ## Enforcement choices
 
@@ -145,8 +151,9 @@ Rules:
   ban, normal verification applies. A release of a normal ban by a
   higher authority puts the device in **cooldown** (default 24 h):
   the same trigger class cannot re-ban it, and the refusal is
-  logged. Only a *heavier* trigger class or a human can break a
-  cooldown.
+  logged. A *heavier* trigger class or a human can break a
+  cooldown; correlation-forced and test-class cases follow their
+  own rules below.
 - **Flap damping**: if releases repeat for one device (default 2), automatic
   response for that device stops and the case is escalated to the human.
   The count is per ban episode (`req`) and trigger class: releasing
@@ -195,25 +202,22 @@ Detectors identify a device by MAC, IP, and human-assigned name —
 send **everything known at once** in one object
 (`{"mac": ..., "ip": ..., "name": ...}`, at least one field), because
 the extra fields are both cross-checks (a MAC/IP disagreement is itself
-evidence) and inference material for the LLM. Resolution is
-strictly ordered: **MAC first, then IP, then name**. An IP is resolved
-to the MAC that held it *at the event time* (DHCP addresses rot; the
-current mapping may already be another device), and a name matches only
-exactly — names have typos and duplicates, so several exact matches are
-ambiguous, not a match.
+evidence) and inference material for the LLM. Enforcement identity
+is resolved **MAC first, then IP**; a name alone never decides the
+enforcement MAC — it is profile material for the review.
 
-Identification is not left to the detector. The daemon resolves
-IP→MAC itself, at event time, through the bundled resolver
-(`everytrust_resolver.py`) fed by the bundled collector
-(`collector/activeban-collect.sh`, which pulls the router's neighbor
-table and DHCP leases over SSH): sources are tried in a fixed
-priority (local neighbor table, router neighbor table, DHCP lease,
-detector-supplied client table, static reservations, then stale
-history), each attribution carries its source and age, and a
-later-learned mapping never rewrites an earlier event's attribution.
-This is the part that makes MAC-keyed enforcement work on a real LAN,
-where DHCP addresses rot, IPv6 privacy addresses rotate, and a
-detector often sees only an IP.
+For an IP-only report, the daemon identifies the device from the
+latest valid collector data at acceptance time: the bundled resolver
+(`everytrust_resolver.py`, current-attribution mode) fed by the
+bundled collector (`collector/activeban-collect.sh`, which pulls the
+router's neighbor table and DHCP leases over SSH), with priority
+router neighbor > DHCP lease > static reservations. This is
+*current* attribution, not event-time history: a detector that
+needs attribution as of an earlier observation (DHCP addresses rot;
+the current mapping may already be another device) should identify
+the MAC at observation time and send it, as drift2alert does with
+the same resolver's history mode. The resolver library supports
+more sources and modes than the daemon currently feeds it.
 
 A ban needs a MAC; an event whose MAC cannot be determined is reported
 for human judgement, never banned on a guess (an executor that can
@@ -229,7 +233,7 @@ fleet by MAC address); internally, profiles, the do-not-block list and
 enforcement stay keyed by MAC. The device table is meant to be
 generated from the name registry, the DHCP lease/reservation table,
 IP↔MAC history and an OUI table — see
-[`docs/integration.md`](docs/integration.md) §1, "Device identification".
+[`integration.md`](integration.md) §1, "Device identification".
 
 The review also needs *context*, in fixed fields rather than prose:
 each table row carries an `expected` summary in a fixed three-part
@@ -238,7 +242,7 @@ and each event carries a counted `recent` block (window, counts, top
 and *new* destinations) plus a `baseline` block when the detector has
 history — or an explicit `"baseline": null` when it has none.
 Worked examples for DNS, IDS and minimal detectors are in
-[`docs/integration.md`](docs/integration.md) §1, "Event context".
+[`integration.md`](integration.md) §1, "Event context".
 
 ## Canary probe in full
 
@@ -262,7 +266,7 @@ surface. activeban uses a **DNS canary** instead:
   refused, as for every trigger.
 
 Details and the staged procedure are in
-[`docs/integration.md`](docs/integration.md) §7–8.
+[`integration.md`](integration.md) §7 (canary) and §8 (detector prompts).
 
 ## What activeban is not
 

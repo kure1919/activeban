@@ -2,9 +2,9 @@
 
 ## Supported versions
 
-Only the latest state of the `main` branch is supported. There are no
-releases and no backports; this is a best-effort "utakata" project and
-maintenance may stop at any time.
+Only the latest state of the `main` branch is supported; there are
+no backports to old tags (v0.1.x tags mark deployed states). Support
+is best-effort.
 
 ## Reporting a vulnerability
 

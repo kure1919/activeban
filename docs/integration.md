@@ -394,11 +394,11 @@ unknown policy keys (including `ban_cmd`, `release_cmd`,
 `legacy_executor`, `interface`, `units`) are a startup error, and a
 state file whose schema is not the current version (3) fails to
 start. Breaking changes are documented with their update procedure
-(section 7) instead of migrated.
+(section 7b) instead of migrated.
 
 ### Configuration
 
-Executors are registered in `policy.json` (section 7):
+Executors are registered in `policy.json` (section 7b):
 
 ```json
 {
@@ -461,11 +461,10 @@ ban by re-banning without an intervening release, and omit
 logical expiry). That extension behaviour was verified on both APs
 of the reference deployment on 2026-12-16, together with the
 32-bit `ban_time` wrap. The executor and its AP-side agent are
-implemented, but the remaining acceptance gates (Dropbear
-restriction enforcement, `jshn.sh` semantics, `del_client` response
-shape, sysupgrade survival, daemon-host→AP reachability) have not
-been run on production hardware, so flint-kick stays registered
-`enabled: false` until they pass — see
+accepted and enabled on the reference deployment (2026-12-19, 11
+units); sysupgrade survival is the one unverified item there. A new
+deployment must still pass its own acceptance gates before enabling
+— keep flint-kick registered `enabled: false` until they pass. See
 [`flint-kick.md`](flint-kick.md) for the deployment and acceptance
 procedure. If a refresh cannot run before
 the physical expiry — communication failure, daemon stopped — a
@@ -607,7 +606,7 @@ Existing `PIHOLE_CACERT` and `http` setups are unchanged.
 |---|---|---|---|
 | `fw.d/activeban-pihole` | one per configured Pi-hole server (unit id = stable instance name from `PIHOLE_INSTANCES`, separated from the URL) | Assigns the client, keyed by MAC, exclusively to a dedicated group whose only list entry is a deny-all regex (`.*`); release removes the assignment (deleting the client entry when the ban group was its only group). Success is judged by re-reading the client entry and verifying the blocking mechanism (ban group enabled, deny-all regex present/enabled/assigned to exactly that group) on that server; `check` reports `effective: false` when the mechanism is broken so reconcile re-bans to repair it. A one-sided success is kept as that unit's applied record and the other unit is repaired by reconcile — there is no cross-unit rollback. | The group and regex entry persist on each Pi-hole; membership is daemon-driven via release/TTL. DNS-layer only: it stops name resolution for devices that use Pi-hole, not direct-IP traffic or DNS-over-HTTPS to an outside resolver. The executor owns the Pi-hole client entry of any MAC it bans. |
 | `fw.d/activeban-ip` (nft-wan) | one (the gateway) | nft forward drop on the gateway via an SSH forced command, with CIDR/protected-IP guards. | Passes TTL to nft as an element timeout (daemon TTL + grace) as well. **Not yet verified on real hardware**; bench it (offload, fw4 priority, NAT matching) and use `ACTIVEBAN_DRY_RUN=1` first. See the script header. |
-| `fw.d/activeban-flint` (flint-kick) + `fw.d/flint-kick-agent.sh` (on each AP) | one per AP × BSS (unit id `"<ap-name>/<bss>"`) | hostapd deny + deauthenticate via ubus `del_client` / `list_bans`, reached over SSH with a per-AP key pinned to a per-AP `known_hosts`, executing only the root-owned agent as a forced command. Implemented, but **not yet accepted on real hardware**; keep registered `enabled: false` until the gates in [`flint-kick.md`](flint-kick.md) pass. | Bench-verified 2026-12-16 on both APs: hostapd `ban_time` wraps at 32 bits, and re-banning without an intervening release extends the existing ban. The executor therefore caps the final physical TTL (grace included) at 1,800 s and relies on `refresh_ban_on_reconcile: true` (60 s reconcile) to extend it every cycle. A refresh missed past the physical expiry leaves an enforcement gap. `release_unowned: false`: externally applied hostapd bans are neither adopted nor released. |
+| `fw.d/activeban-flint` (flint-kick) + `fw.d/flint-kick-agent.sh` (on each AP) | one per AP × BSS (unit id `"<ap-name>/<bss>"`) | hostapd deny + deauthenticate via ubus `del_client` / `list_bans`, reached over SSH with a per-AP key pinned to a per-AP `known_hosts`, executing only the root-owned agent as a forced command. Accepted and enabled on the reference deployment (2026-12-19); a new deployment keeps it registered `enabled: false` until its own gates in [`flint-kick.md`](flint-kick.md) pass. | Bench-verified 2026-12-16 on both APs: hostapd `ban_time` wraps at 32 bits, and re-banning without an intervening release extends the existing ban. The executor therefore caps the final physical TTL (grace included) at 1,800 s and relies on `refresh_ban_on_reconcile: true` (60 s reconcile) to extend it every cycle. A refresh missed past the physical expiry leaves an enforcement gap. `release_unowned: false`: externally applied hostapd bans are neither adopted nor released. |
 
 ---
 
@@ -740,8 +739,12 @@ Do not connect a real detector and a real router at the same time on the
 first attempt. Stage it:
 
 1. Install with every executor `enabled: false` in `policy.json`.
-   Commands are then accepted and recorded with enforcement pending,
-   but nothing is physically applied.
+   In this state no ban is accepted: a non-protected target returns
+   `warn_only` (`no permitted executor for this device`) and no
+   command is recorded. This is a policy smoke test, not a dry run.
+   `enabled: false` stops new bans only; a registered executor's
+   `check` and release responsibility continue, and an executor with
+   `release_unowned: true` can still release unowned bans.
 2. Put one sacrificial test MAC in the normal blockable set and one router
    or server MAC in `do_not_block`.
 3. Start `activeban.service`; the verify service can wait until the basic
@@ -761,15 +764,17 @@ first attempt. Stage it:
      --ttl 60
    ```
 
-   Check for `"ok": true`, then inspect `activeban.py status`
-   (enforcement stays pending while no executor is enabled).
-6. Confirm the test ban is released after the TTL, or release it as root.
-7. Configure and enable one real executor. Repeat the same test and
-   verify the state on the router/AP itself, not only in activeban's
-   status.
-8. Test a deliberate enforcement failure (for example, a temporarily wrong
-   target host in a staging configuration) and confirm the report returns
-   `"ok": false` and no ban is recorded.
+   With executors still disabled, check for `"ok": false` /
+   `warn_only` and confirm `activeban.py status` shows no command.
+6. Configure and enable one real executor against a test device.
+   Repeat the same test and verify separately: command acceptance
+   (`"ok": true`), physical effect on the router/AP itself, and
+   release (TTL or root) taking physical effect.
+7. Test a deliberate enforcement failure (for example, a temporarily
+   wrong target host in a staging configuration). The command is
+   still accepted and recorded; reconcile reports the executor
+   `unknown`/unconfirmed and retries — the failure shape is
+   "recorded, not yet applied", not "no ban".
 9. Only then connect the production detector, preferably through the JSON
    or SSH forced-command interface above.
 
@@ -865,7 +870,7 @@ reason string.
 
 ---
 
-## 7. Independent executors
+## 7b. Independent executors
 
 Enforcement is delegated to independent executors, all speaking
 the Unit interface of section 4. The daemon owns

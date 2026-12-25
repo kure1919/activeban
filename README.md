@@ -54,7 +54,7 @@ detector ──report──▶ activeban daemon ──▶ executor commands ─�
                      notifications (Nextcloud Talk, with offline spool)
                           │
                      human can ban / release / override at any time
-                     every ban expires by TTL
+                     every ban carries a logical TTL
 ```
 
 - **Detection** is external. A published detector speaking this
@@ -64,11 +64,15 @@ detector ──report──▶ activeban daemon ──▶ executor commands ─�
 - **Enforcement** is delegated to executor commands speaking one
   **Unit interface** (`check` / `ban` / `release` over named units),
   reconciled independently — partial failure keeps the successful
-  defences and repairs the rest. Included: Pi-hole v6 DNS ban (one
-  unit per server), nft WAN drop on the gateway, Wi-Fi kick (hostapd
-  deny + deauthenticate, one unit per AP × BSS, enabled on the
-  author's network — see `docs/flint-kick.md`). Anything scriptable
-  to the Unit interface is just another executor.
+  defences and repairs the rest. Included, with their limits:
+  Pi-hole v6 DNS ban (one unit per server; stops name resolution for
+  wired and wireless clients alike, not direct-IP traffic or outside
+  DoH; no physical TTL, so a ban can outlive a stopped daemon until
+  released), nft WAN drop on the gateway (stops WAN traffic, not
+  same-segment device-to-device traffic), Wi-Fi kick (hostapd deny +
+  deauthenticate, one unit per AP × BSS; enabled on the author's
+  network — see `docs/flint-kick.md`). Anything scriptable to the
+  Unit interface is just another executor.
 
 > **Status: v0.1 — in stable operation** since December 2026 on the
 > author's own network, with two enforcement kinds live (Pi-hole and
@@ -96,24 +100,28 @@ than approving every ban in advance.
 Authority comes from the **Unix UID** connecting to the daemon's
 socket (`SO_PEERCRED`), never from a CLI flag: the detector account
 may only `report`, the LLM account may only submit verdicts (direct
-`release` is refused), root may do everything. A release starts a
-**cooldown** so the same trigger cannot immediately re-ban; repeated
-releases **flap-damp** into human escalation; a **do-not-block list**
-is refused for every role; every ban **expires by TTL**; if the LLM
-API is unreachable, bans stay. Detector-observed strings are treated
+`release` is refused; human bans and forced-KEEP bans are beyond its
+reach), root may do everything. Releasing a normal machine ban
+normally starts a **cooldown** so the same trigger cannot immediately
+re-ban, and repeated releases **flap-damp** into human escalation
+(exceptions — provisional, test-class, TTL expiry — are in the full
+rules); a **do-not-block list** is refused for every role; every ban
+carries a **logical TTL**, with physical release confirmed by
+reconcile; if the LLM API is unreachable, bans stay until that TTL. Detector-observed strings are treated
 as data, never instructions, and judgement rules live in
 administrator-installed prompt files a report cannot select.
 Full rules: [`docs/design.md`](docs/design.md#authority-rules-in-full).
 
 ## Device identity, in brief
 
-Bans are keyed by **MAC**, and identification is not left to the
-detector: the daemon resolves IP→MAC itself, at event time, through
-the bundled resolver and collector (router neighbor table and DHCP
-leases over SSH), with fixed source priority and provenance on every
-attribution. DHCP addresses rot and IPv6 privacy addresses rotate;
-an event whose MAC cannot be determined is reported for human
-judgement, never banned on a guess.
+Bans are keyed by **MAC**. A detector that knows the MAC sends it;
+for an IP-only report the daemon identifies the device from the
+latest valid collector data (router neighbor table and DHCP leases
+over SSH) at acceptance time. A detector that needs attribution as
+of an earlier observation should send the MAC it identified then.
+An event whose MAC cannot be determined is reported for human
+judgement, never banned on a guess (a strictly-scoped provisional
+IP ban is the one exception, where an executor supports it).
 Full detail: [`docs/design.md`](docs/design.md#device-identity-in-full).
 
 ## Canary probe, in brief
@@ -164,11 +172,12 @@ Full detail: [`docs/design.md`](docs/design.md#canary-probe-in-full).
 1. Create users/groups: a system group `activeban`; a daemon user; `qllm` and
    `qdetect` system users, both in group `activeban`. Map them in `policy.json`
    (`role_users`).
-2. Install `activeban.py` and the executors to `/usr/local/sbin/`
-   (`deploy.sh` does this). Keep every executor `enabled: false` in
-   policy until its own configuration is ready; a ban accepted with
-   no executor enabled is recorded as a command with enforcement
-   pending, not applied.
+2. Keep every executor `enabled: false` in policy until its own
+   configuration is ready. With no permitted executor, a ban is
+   **not** accepted: the reply is `warn_only` and no command is
+   recorded. Note `enabled: false` stops new bans only — a
+   registered executor's `check` and release responsibility continue.
+   This state is a policy smoke test, not a dry run of enforcement.
 3. Prepare the configuration in the repository root (real files are
    covered by `.gitignore` and cannot be committed by accident):
    - `policy.json`: copy `examples/policy.example.json` and edit
@@ -180,13 +189,21 @@ Full detail: [`docs/design.md`](docs/design.md#canary-probe-in-full).
      or generate a skeleton from a MAC→name registry with
      `examples/make_device_profiles.py`, then fill in each device's
      `expected` summary
-   Then run `deploy.sh` as root: it installs everything, including the
-   secret files with owner `root:<reader>` and mode `640`.
-4. Install the systemd units, `systemctl enable --now activeban activeban-verify`.
-5. Try it (as root = human):
+   Decide `do_not_block`, each executor's targets and
+   `release_unowned` before enabling anything. `deploy.sh` installs
+   files, users and units (secret files `root:<reader>`, mode `640`);
+   it does not configure executor targets (`fw-target.conf`), the
+   collector's keys and schedule, or the detector prompt files named
+   in `llm.json` — see [`docs/integration.md`](docs/integration.md).
+4. `systemctl enable --now activeban activeban-verify`.
+5. Smoke-test the policy (as root = human), executors still disabled:
    - `activeban.py ban <a protected MAC>` → refused
-   - `activeban.py ban <a test device MAC> --ttl 60` → banned, auto-released in 60 s
+   - `activeban.py ban <a test device MAC> --ttl 60` → `warn_only`,
+     no command recorded
    - `activeban.py status`
+   Then configure and enable one executor against a test device and
+   verify command acceptance, physical effect and release separately
+   (checklist in `docs/integration.md` §6).
 
 Before connecting a production detector or router, follow the staged
 first-run checklist in [`docs/integration.md`](docs/integration.md). It
